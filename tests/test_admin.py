@@ -69,3 +69,18 @@ def test_no_self_lockout_and_one_owner_stays(client):
     c, h = client, _h(client, "own")
     assert c.patch("/admin/users/own", headers=h, json={"active": False}).status_code == 400
     assert c.patch("/admin/users/own", headers=h, json={"role": "staff"}).status_code == 400
+
+
+def test_receiving_list_is_blind(client):
+    """The receive form gets codes, names and what to scan for an expected arrival — never the expected quantity."""
+    from omai.models import ExpectedReceipt
+
+    with client.factory() as s:
+        s.add(ExpectedReceipt(po_ref="SAP кирим 9001", sku="TANITA1", location_code="WH1", qty_expected=3,
+                              erp_posted=True))
+        s.commit()
+    r = client.get("/receiving", params={"po_ref": "SAP кирим 9001"}, headers=_h(client, "otabek"))
+    assert r.status_code == 200
+    assert r.json() == [{"sku": "TANITA1", "name": "Tanita scale", "location": "WH1", "serials": False,
+                         "batch": False, "expiry": False}]
+    assert "3" not in r.text

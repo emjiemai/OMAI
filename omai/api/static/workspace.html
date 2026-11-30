@@ -18,7 +18,7 @@
   button.primary { background:var(--accent); color:#fff; border-color:var(--accent) }
   input { font:inherit; padding:10px; border-radius:8px; border:1px solid var(--line); width:100%; background:var(--card); color:var(--ink) }
   table { width:100%; border-collapse:collapse } td { padding:6px 4px; border-bottom:1px solid var(--line) }
-  td input { width:90px }
+  td input { width:90px } td input.wide { width:100% }
 </style>
 </head>
 <body>
@@ -76,6 +76,7 @@ async function act(t, a) {
   try {
     if (a === 'submit' && (t.kind === 'count' || t.kind === 'recount') && t.ref) return countView(t);
     if (a === 'submit' && t.kind === 'shelving' && t.location) return shelvingView(t);
+    if (a === 'submit' && t.kind === 'receive' && t.ref) return receiveView(t);
     let note = '';
     if (a === 'help' || a === 'problem') { note = prompt('Нима муаммо? Қисқа ёзинг:') || ''; }
     const evidence = a === 'submit' ? { note: prompt('Нима қилинди? (сканерлар алоҳида сақланади)') || 'бажарилди' } : null;
@@ -137,6 +138,41 @@ async function shelvingView(t, note) {
       const r = await api(`/shelving/${encodeURIComponent(t.location)}`, { method:'POST', body: JSON.stringify(body) });
       shelvingView(t, { text: `${body.qty} × ${body.sku} → ${body.bin.toUpperCase()} жойлашди. Қолди: ${r.items_left} та товар.` });
     } catch (e) { shelvingView(t, { text: e.message, bad: true }); }
+  };
+}
+
+// Blind receipt: what arrived, counted by the receiver. The expected quantity is never shown; short / over are
+// found by the server. One receipt id per opened form, so pressing the button twice books nothing twice.
+async function receiveView(t, note) {
+  const poRef = t.ref.slice('receive:'.length);
+  const lines = await api('/receiving?po_ref=' + encodeURIComponent(poRef));
+  if (!lines.length) { alert('Бу кирим бўйича қабул қиладиган товар қолмади.'); return tasksView(); }
+  const rid = scanId();
+  app.innerHTML = `<div class="card"><b>${esc(t.title)}</b>
+    <p class="muted">Келган товарни санаб ёзинг: бутун ва шикастланган алоҳида. Келмаган бўлса бўш қолдиринг.</p>
+    <div id="note" class="over">${esc(note || '')}</div>
+    <table>${lines.map((l, i) => `<tr><td>${esc(l.sku)}<br><span class="muted">${esc(l.name)}</span></td>
+      <td><input data-good="${i}" inputmode="decimal" placeholder="бутун"></td>
+      <td><input data-bad="${i}" inputmode="decimal" placeholder="шикаст"></td></tr>
+      ${l.serials ? `<tr><td colspan="3"><input class="wide" data-sn="${i}" placeholder="серия рақамлари (бўш жой билан)"></td></tr>` : ''}
+      ${l.batch ? `<tr><td colspan="3"><input class="wide" data-batch="${i}" placeholder="партия рақами"></td></tr>` : ''}
+      ${l.expiry ? `<tr><td colspan="3"><input class="wide" data-exp="${i}" type="date"></td></tr>` : ''}`).join('')}</table>
+    <button class="primary" id="send">Қабул қилдим</button> <button id="back">Орқага</button></div>`;
+  document.getElementById('back').onclick = tasksView;
+  document.getElementById('send').onclick = async () => {
+    const val = (attr, i) => { const el = document.querySelector(`[data-${attr}="${i}"]`); return el ? el.value.trim() : ''; };
+    const scans = lines.map((l, i) => ({ l, good: Number(val('good', i) || 0), bad: Number(val('bad', i) || 0),
+      sn: val('sn', i), batch: val('batch', i), exp: val('exp', i) })).filter(x => x.good > 0 || x.bad > 0);
+    if (!scans.length) return receiveView(t, 'Ҳеч нарса ёзилмади. Келган миқдорни киритинг.');
+    try {
+      for (const x of scans) {
+        await api('/receive', { method:'POST', body: JSON.stringify({ receipt_id: rid, po_ref: poRef, sku: x.l.sku,
+          location: x.l.location, good_qty: x.good, damaged_qty: x.bad, serials: x.sn ? x.sn.split(/\s+/) : [],
+          batch: x.batch, expiry: x.exp ? x.exp + 'T00:00:00' : null }) });
+      }
+      await api(`/tasks/${t.id}/submit`, { method:'POST', body: JSON.stringify({ evidence: { receipt: rid, lines: scans.length } }) });
+      tasksView();
+    } catch (e) { document.getElementById('note').textContent = e.message; }
   };
 }
 

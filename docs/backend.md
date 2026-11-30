@@ -99,7 +99,10 @@ guessing. Its `CLAUDE.md` and `docs/agent-specs/*.md` are the reference.
 - In mgmg's DB (read-only check, 27.11.2026, after the gateway update):
   - **`stock_moves` is filled** (the last 45 days on the first push, then every 30 min): `receipt` 164 lines
     (14.10–19.11), `transfer` 317 (13.10–25.11), `goods_issue` 6, `goods_receipt` 3. So `omai_feed.sap_moves(since)`
-    now returns rows — OMAI's SAP movements for SAP-authority locations and the system-mismatch checks have data.
+    now returns rows. OMAI uses them since 30.11.2026 at warehouses it runs only (`mgmg_feed.sync_moves`): documents
+    into the warehouse → expected arrivals + receive task; out of it → compared with the staff's scans. Lines OMAI saw
+    before a warehouse's opening are inside it (`sap_moves_seen`). Warehouses SAP runs keep no OMAI book (that
+    would need an opening per warehouse): they are compared by the stock picture only.
   - **`stock_history`**: the daily stock picture per item × warehouse from 16.11.2026 (`omai_feed.sap_stock()` reads
     the latest day).
   - **Open sales-order lines** (27 lines, 11 orders, 2 warehouses on 27.11): `omai_feed.sap_orders()` — the fifth

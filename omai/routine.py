@@ -134,14 +134,7 @@ def assign(s: Session) -> dict:
         if due and lead and checker and lead.id != checker.id:
             counting.create(s, location=loc.code, counter=lead, checker=checker, deadline=_today_at(11, 0), skus=due)
             out["counts"] += 1
-        for r in s.scalars(select(ExpectedReceipt).where(ExpectedReceipt.location_code == loc.code,
-                                                         ExpectedReceipt.status.in_(["expected", "partial"]))):
-            if r.due_at and _aware(r.due_at).date() <= datetime.now(settings.tz).date() and \
-                    not tasks.open_for_ref(s, f"receive:{r.po_ref}"):
-                tasks.create(s, kind="receive", title=f"{r.po_ref} ни қабул қилиш: буюртма, юк хати ва товарни текширинг",
-                             deadline=today_end, assignee_id=lead.id if lead else None, location=loc.code,
-                             ref=f"receive:{r.po_ref}", result_required="Артикул, миқдор, серия/партияни сканерланг; шикастни ёзинг.")
-                out["receiving"] += 1
+        out["receiving"] += receiving_tasks(s, loc, today_end)
         for o in s.scalars(select(DispatchOrder).where(DispatchOrder.location_code == loc.code,
                                                        DispatchOrder.status == "open",
                                                        DispatchOrder.release_status == "approved")):
@@ -151,6 +144,20 @@ def assign(s: Session) -> dict:
                              ref=f"order:{o.order_ref}", result_required="Ячейка ва серия рақамларини сканерланг; топширилгани ҳақида далил.")
                 out["dispatch"] += 1
     return out
+
+
+def receiving_tasks(s: Session, loc: Location, deadline: datetime) -> int:
+    """One receive task per expected arrival due by today that has none open (also called when SAP posts one)."""
+    lead, n = _lead(s, loc), 0
+    for r in s.scalars(select(ExpectedReceipt).where(ExpectedReceipt.location_code == loc.code,
+                                                     ExpectedReceipt.status.in_(["expected", "partial"]))):
+        if r.due_at and _aware(r.due_at).astimezone(settings.tz).date() <= datetime.now(settings.tz).date() and \
+                not tasks.open_for_ref(s, f"receive:{r.po_ref}"):
+            tasks.create(s, kind="receive", title=f"{r.po_ref} ни қабул қилиш: буюртма, юк хати ва товарни текширинг",
+                         deadline=deadline, assignee_id=lead.id if lead else None, location=loc.code,
+                         ref=f"receive:{r.po_ref}", result_required="Артикул, миқдор, серия/партияни сканерланг; шикастни ёзинг.")
+            n += 1
+    return n
 
 
 def progress(s: Session) -> dict:

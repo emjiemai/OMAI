@@ -23,7 +23,8 @@ KIND_UZ = {"allocation_short": "банд қилишга етмади", "count_va
            "damaged_receipt": "шикастланган қабул", "erp_posting_pending": "SAP'га киритилмаган",
            "expired_saleable": "муддати ўтган товар сотувда", "late_receipt": "кечиккан қабул",
            "negative_stock": "манфий қолдиқ", "old_allocation": "эски банд", "order_closed_in_sap": "буюртма SAP'да ёпилган", "over_receipt": "ортиқча қабул",
-           "release_blocked": "чиқариш тўхтатилди", "short_receipt": "кам қабул", "source_down": "манба ишламаяпти",
+           "release_blocked": "чиқариш тўхтатилди", "sap_out_unscanned": "SAP'даги чиқим сканерланмаган",
+           "sap_receipt_cancelled": "SAP'да бекор қилинган кирим", "short_receipt": "кам қабул", "source_down": "манба ишламаяпти",
            "system_mismatch": "тизимлар мос эмас", "transfer_incomplete": "кўчириш тугалланмаган",
            "transfer_overdue": "кўчириш кечикди", "unmapped": "боғланмаган товар / жой"}
 

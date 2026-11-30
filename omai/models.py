@@ -421,6 +421,18 @@ class SourceSync(Base):
     failures: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class SapMoveSeen(Base):
+    """When OMAI first saw each SAP movement line (mgmg's ``updated_at`` changes on every push, so it can't tell).
+
+    A line seen before a warehouse switched to OMAI is inside that warehouse's opening (SAP's stock picture of the
+    same push); only lines seen after it are new for OMAI. ``baseline`` = present on OMAI's very first read."""
+
+    __tablename__ = "sap_moves_seen"
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)        # kind:doc_entry:line_num
+    first_seen_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=now_utc)
+    baseline: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class ExternalBalance(Base):
     """What each system says is on hand, as last read. Compared, never averaged."""
 

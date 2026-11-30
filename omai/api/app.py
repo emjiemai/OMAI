@@ -206,6 +206,23 @@ class ShelveIn(BaseModel):
     lot: str = ""
 
 
+@app.get("/receiving")
+def receiving_list(po_ref: str, user: User = Depends(current_user), s: Session = Depends(db)) -> list[dict]:
+    """What an expected arrival should contain — codes, names and what to scan, never the expected quantity (blind
+    receipt: shortages and overages are found by ``warehouse.receive``)."""
+    from omai.models import ExpectedReceipt, Item
+
+    out = []
+    for e in s.scalars(select(ExpectedReceipt).where(ExpectedReceipt.po_ref == po_ref,
+                                                     ExpectedReceipt.status.in_(["expected", "partial"]))
+                       .order_by(ExpectedReceipt.sku)):
+        item = s.get(Item, e.sku)
+        out.append({"sku": e.sku, "name": item.name if item else "", "location": e.location_code,
+                    "serials": bool(item and item.serial_tracked), "batch": bool(item and item.batch_tracked),
+                    "expiry": bool(item and item.expiry_tracked)})
+    return out
+
+
 @app.get("/shelving/{loc}")
 def shelving_list(loc: str, user: User = Depends(current_user), s: Session = Depends(db)) -> dict:
     """What still has no shelf (codes and names, no quantities) and the shelves to choose from."""

@@ -61,6 +61,13 @@ units) → cause + corrective task → **approval** (not the requester, not a co
 bound to the exact payload hash) → posting with the separate SAP posting user → close → next date from the
 accepted count (A weekly, B monthly, C quarterly; original deadlines kept).
 
+On the work page (30.11): when the counter submits, the count is compared with the book at once and the checker gets
+a Telegram note (counts only). The checker's **Санашлар** list → **Кўриб чиқиш**: lines still to be (re)counted show
+neither the book nor earlier answers; the recount is the checker's task (its form is blind). Two agreeing counts show
+book, both answers and the difference → cause → **Тузатишни сўраш**. Approvers (manager / accountant / owner) see
+**Тасдиқлаш**: approve or refuse — not their own request, not a count they took part in — then **Бажариш** books the
+correction in OMAI (accounting enters the SAP document). When every line is matched or corrected: **Санашни ёпиш**.
+
 ### Who may do what
 
 | Role | Can |
@@ -110,7 +117,8 @@ Builds a local `rehearsal.db` from the live systems (read-only): warehouses, ite
 links; three test people `boss` / `ombor` / `tekshir` (one PIN, asked, never shown); 01 switched to OMAI, shelves
 G01–G10 + FLOOR, and the baseline count sent to `ombor`. The local `.env` needs a **test** bot's token, the 1C
 variables and `MGMG_SAP_READER_URL` (omai_reader with mgmg-db's External host). Then run the web app and the bot
-loop with the same `DATABASE_URL=sqlite:///rehearsal.db` in front. Production is not touched.
+loop with the same `DATABASE_URL=sqlite:///rehearsal.db` in front. Production is not touched. The whole count runs
+from the pages: `ombor` counts, `tekshir` reviews and recounts, `boss` approves and carries out, `tekshir` closes.
 
 ## Test it locally (before production)
 

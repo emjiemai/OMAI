@@ -99,11 +99,33 @@ def act(s: Session, task: Task, action: str, actor: User, note: str = "", eviden
     task.updated_at = now_utc()
     if action == "start" and task.kind == "count" and task.ref and task.ref.startswith("count:"):
         _start_count(s, task.ref.split(":", 1)[1])
+    if action == "submit" and task.kind in ("count", "recount") and task.ref and task.ref.startswith("count:"):
+        _count_submitted(s, task.ref.split(":")[1])
     audit(s, actor.id, f"task.{action}", task.id, note=note)
     if action == "accept":
         assignee = s.get(User, task.assignee_id) if task.assignee_id else None
         tell(s, assignee, f"✅ Раҳмат, «{task.title}» қабул қилинди.", dedupe_key=f"task:{task.id}:thanks")
     return task
+
+
+def _count_submitted(s: Session, count_id: str) -> None:
+    """A submitted count (or recount) is compared with the book at once — evaluating never changes stock — and the
+    checker is told what is left, in counts only (no quantities)."""
+    from omai import counting
+    from omai.ledger import StockError
+    from omai.models import Count
+
+    c = s.get(Count, count_id)
+    if c is None or c.status not in ("counting", "recount"):
+        return
+    try:
+        r = counting.evaluate(s, c)
+    except StockError:
+        return
+    parts = [f"мос {r['matched']}"] + [f"{label} {r[k]}" for k, label in (("recount", "қайта санаш"),
+             ("investigate", "фарқ тасдиқланди"), ("blank", "саналмаган")) if r[k]]
+    tell(s, s.get(User, c.checker_id), f"🔎 {c.location_code} санаши топширилди ({c.id[:8]}): {', '.join(parts)}.\n"
+         f"Кўриб чиқинг: {settings.public_url}/", dedupe_key=None)
 
 
 def _start_count(s: Session, count_id: str) -> None:

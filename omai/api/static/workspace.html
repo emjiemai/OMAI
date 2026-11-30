@@ -57,7 +57,10 @@ function loginView() {
 async function tasksView() {
   let list;
   try { list = await api('/me/tasks'); } catch (e) { return loginView(); }
-  app.innerHTML = list.length ? '' : '<div class="card muted">Очиқ топшириқ йўқ. Раҳмат.</div>';
+  app.innerHTML = '';
+  await countsSection();
+  await approvalsSection();
+  if (!list.length) app.appendChild($('<div class="card muted">Очиқ топшириқ йўқ. Раҳмат.</div>'));
   for (const t of list) {
     const due = new Date(t.deadline).toLocaleString([], { hour:'2-digit', minute:'2-digit', day:'2-digit', month:'2-digit' });
     const c = $(`<div class="card"><b>${esc(t.title)}</b>
@@ -174,6 +177,99 @@ async function receiveView(t, note) {
       tasksView();
     } catch (e) { document.getElementById('note').textContent = e.message; }
   };
+}
+
+// ---------------------------------------------------------------- checker: counts to review
+const num = v => v == null ? '—' : String(Math.round(Number(v) * 1000) / 1000);
+const APPROVAL_UZ = {pending: 'тасдиқ кутилмоқда', approved: 'тасдиқланди, бажариш кутилмоқда', executed: 'бажарилди'};
+
+async function countsSection() {
+  let counts; try { counts = await api('/me/counts'); } catch (e) { return; }   // not a reviewing role
+  if (!counts.length) return;
+  const c = $(`<div class="card"><b>Санашлар</b>${counts.map(k => `<div style="margin-top:8px">
+    ${esc(k.location)} · ${esc(k.status_label)} · санади: ${esc(k.counter)}
+    <div class="muted">${Object.entries(k.by_status).map(([s, n]) => esc(s) + ' ' + n).join(', ')}</div>
+    <button data-c="${k.id}">Кўриб чиқиш</button></div>`).join('')}</div>`);
+  c.querySelectorAll('[data-c]').forEach(b => b.onclick = () => reviewView(b.dataset.c));
+  app.appendChild(c);
+}
+
+// Lines still to be counted show no book quantity and no earlier answers (the recount is blind too).
+async function reviewView(cid, note) {
+  let r; try { r = await api(`/counts/${cid}/review`); } catch (e) { alert(e.message); return tasksView(); }
+  const open = r.lines.filter(l => !['matched', 'resolved'].includes(l.status));
+  const done = r.lines.filter(l => ['matched', 'resolved'].includes(l.status));
+  const who = l => l.results.map(x => `${x.round}-санаш: ${esc(x.by)}${x.qty == null ? '' : ' — ' + num(x.qty)}`).join('<br>');
+  const last = l => { const q = l.results.filter(x => x.qty != null); return q.length ? q[q.length - 1].qty : null; };
+  const lineCard = l => {
+    const head = `<b>${l.bin ? esc(l.bin) : 'бутун омбор'} · ${esc(l.sku === '*' ? '(бўш бўлиши керак)' : l.sku)}</b>
+      ${l.name ? '<span class="muted">' + esc(l.name) + '</span>' : ''} ${l.unlisted ? '<span class="muted">(рўйхатда йўқ эди)</span>' : ''}
+      <div class="muted">${esc(l.status_label)}</div>`;
+    if (l.status === 'investigating') {
+      const diff = last(l) - l.book;
+      return `<div class="card">${head}
+        <div>Ҳисобда: <b>${num(l.book)}</b> · саналди: <b>${num(last(l))}</b> · фарқ: <b class="over">${diff > 0 ? '+' : ''}${num(diff)}</b></div>
+        <div class="muted">${who(l)}</div>
+        ${l.approval ? `<p>Тузатиш: <b>${esc(APPROVAL_UZ[l.approval.status] || l.approval.status)}</b></p>` : `
+        <p class="muted">Икки мустақил санаш бир хил. Сабабини текшириб ёзинг (кечиккан ҳужжат, бошқа жойда, нотўғри бирлик…).</p>
+        <input data-cause="${l.id}" value="${esc(l.cause || '')}" placeholder="Сабаб">
+        <button data-save="${l.id}">Сабабни сақлаш</button>
+        ${l.cause ? `<button class="primary" data-adj="${l.id}">Тузатишни сўраш</button>` : ''}`}</div>`;
+    }
+    if (l.status === 'recount') return `<div class="card">${head}<div class="muted">Мустақил қайта санаш керак: топшириқ текширувчига берилган.
+      Олдинги жавоблар ва ҳисобдаги миқдор санаб бўлгунча кўрсатилмайди.</div><div class="muted">${who(l)}</div></div>`;
+    return `<div class="card">${head}<div class="muted">Бўш қолдирилган: санаган киши ушбу қаторни тўлдириши керак.</div></div>`;
+  };
+  app.innerHTML = `<div class="card"><b>${esc(r.location)} санаши · ${esc(r.status_label)}</b>
+    <div class="muted">Санади: ${esc(r.counter)} · текширувчи: ${esc(r.checker)} · ${r.lines.length} қатор, ҳал бўлмаган: ${open.length}</div>
+    <div id="note" class="${note && note.bad ? 'over' : 'muted'}">${esc(note ? note.text : '')}</div>
+    <button id="eval">Қайта баҳолаш</button>
+    ${r.can_close ? '<button class="primary" id="close">Санашни ёпиш</button>' : ''}
+    <button id="back">Орқага</button></div>
+    ${open.map(lineCard).join('')}
+    ${done.length ? `<details class="card"><summary>Мос ва тузатилган қаторлар (${done.length})</summary><table>${done.map(l =>
+      `<tr><td>${l.bin ? esc(l.bin) : 'бутун омбор'}</td><td>${esc(l.sku)} <span class="muted">${esc(l.name)}</span></td><td>${esc(l.status_label)}</td></tr>`).join('')}</table></details>` : ''}`;
+  const go = async (fn, ok) => { try { await fn(); reviewView(cid, ok ? { text: ok } : null); } catch (e) { reviewView(cid, { text: e.message, bad: true }); } };
+  document.getElementById('back').onclick = tasksView;
+  document.getElementById('eval').onclick = () => go(() => api(`/counts/${cid}/evaluate`, { method:'POST' }), 'Қайта баҳоланди.');
+  const cl = document.getElementById('close');
+  if (cl) cl.onclick = async () => {
+    try { await api(`/counts/${cid}/close`, { method:'POST' }); alert('Санаш ёпилди. Раҳмат!'); tasksView(); }
+    catch (e) { reviewView(cid, { text: e.message, bad: true }); }
+  };
+  app.querySelectorAll('[data-save]').forEach(b => b.onclick = () => {
+    const cause = app.querySelector(`[data-cause="${b.dataset.save}"]`).value.trim();
+    if (!cause) return reviewView(cid, { text: 'Сабабни ёзинг.', bad: true });
+    go(() => api(`/counts/${cid}/lines/${b.dataset.save}/cause`, { method:'POST', body: JSON.stringify({ cause }) }), 'Сабаб сақланди.');
+  });
+  app.querySelectorAll('[data-adj]').forEach(b => b.onclick = () =>
+    go(() => api(`/counts/${cid}/lines/${b.dataset.adj}/adjustment`, { method:'POST' }), 'Тузатиш тасдиқлашга юборилди.'));
+}
+
+// ---------------------------------------------------------------- approvers: corrections to decide / carry out
+async function approvalsSection() {
+  let list; try { list = await api('/approvals/open'); } catch (e) { return; }   // not an approver
+  if (!list.length) return;
+  const c = $(`<div class="card"><b>Тасдиқлаш</b>${list.map(a => `<div style="border-top:1px solid var(--line);margin-top:10px;padding-top:8px">
+    <b>${esc(a.action_label)}</b>: ${esc(a.sku)} <span class="muted">${esc(a.name)}</span>
+    <div class="muted">${esc(a.loc)}${a.bin ? ' / ' + esc(a.bin) : ''} · ҳисобда ${num(a.book)} → саналди ${num(a.counted)}
+      (фарқ ${a.diff > 0 ? '+' : ''}${num(a.diff)})${a.value != null ? ' · қиймати ' + Number(a.value).toLocaleString() : ''}</div>
+    <div class="muted">Сабаб: ${esc(a.reason)} · сўради: ${esc(a.requested_by)} · ${esc(APPROVAL_UZ[a.status] || a.status)}</div>
+    ${a.can_decide ? `<button class="primary" data-ok="${a.id}">Тасдиқлаш</button><button data-no="${a.id}">Рад этиш</button>` : ''}
+    ${a.status === 'pending' && a.blocked ? `<div class="muted">Сиз тасдиқлай олмайсиз: ${esc(a.blocked)}.</div>` : ''}
+    ${a.can_execute ? `<button class="primary" data-ex="${a.id}">Бажариш: қолдиқни тузатиш</button>` : ''}</div>`).join('')}</div>`);
+  const act = async (fn) => { try { await fn(); } catch (e) { alert(e.message); } tasksView(); };
+  c.querySelectorAll('[data-ok]').forEach(b => b.onclick = () =>
+    act(() => api(`/approvals/${b.dataset.ok}/decide`, { method:'POST', body: JSON.stringify({ approve: true }) })));
+  c.querySelectorAll('[data-no]').forEach(b => b.onclick = () => {
+    const note = prompt('Нега рад этяпсиз? Қисқа ёзинг:'); if (note === null) return;
+    act(() => api(`/approvals/${b.dataset.no}/decide`, { method:'POST', body: JSON.stringify({ approve: false, note }) }));
+  });
+  c.querySelectorAll('[data-ex]').forEach(b => b.onclick = () => {
+    if (!confirm('Тасдиқланган тузатиш OMAI қолдиғига киритилади. SAP\'да ҳужжатни бухгалтерия алоҳида киритади. Давом этамизми?')) return;
+    act(() => api(`/approvals/${b.dataset.ex}/execute`, { method:'POST' }));
+  });
+  app.appendChild(c);
 }
 
 token ? tasksView() : loginView();

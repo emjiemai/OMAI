@@ -410,14 +410,63 @@ def count_evaluate(cid: str, user: User = Depends(need(Role.checker, Role.manage
     return guard(counting.evaluate, s, _count(s, cid))
 
 
+REVIEW_ROLES = (Role.checker, Role.manager, Role.accountant, Role.owner)
+COUNT_STATUS_UZ = {"open": "очилган", "counting": "саналмоқда", "recount": "қайта санаш", "review": "кўриб чиқиш",
+                   "closed": "ёпилган"}
+LINE_STATUS_UZ = {"pending": "саналмаган", "matched": "мос", "recount": "қайта санаш керак",
+                  "investigating": "фарқ тасдиқланди", "resolved": "тузатилди"}
+BLIND_LINE = ("pending", "recount")   # still to be counted: nobody sees the book or the earlier answers
+
+
+@app.get("/me/counts")
+def my_counts(user: User = Depends(need(*REVIEW_ROLES)), s: Session = Depends(db)) -> list[dict]:
+    """Counts to review: the checker's own; every open one for a manager, accountant or owner."""
+    q = select(Count).where(Count.status.in_(["counting", "recount", "review"])).order_by(Count.created_at)
+    if Role(user.role) == Role.checker:
+        q = q.where(Count.checker_id == user.id)
+    out = []
+    for c in s.scalars(q):
+        by = {}
+        for l in c.lines:
+            by[l.status] = by.get(l.status, 0) + 1
+        counter = s.get(User, c.counter_id)
+        out.append({"id": c.id, "location": c.location_code, "kind": c.kind, "status": c.status,
+                    "status_label": COUNT_STATUS_UZ.get(c.status, c.status), "counter": counter.name if counter else "",
+                    "lines": len(c.lines), "by_status": {LINE_STATUS_UZ.get(k, k): v for k, v in sorted(by.items())}})
+    return out
+
+
 @app.get("/counts/{cid}/review")
-def count_review(cid: str, user: User = Depends(need(Role.checker, Role.manager, Role.accountant, Role.owner)),
-                 s: Session = Depends(db)) -> dict:
+def count_review(cid: str, user: User = Depends(need(*REVIEW_ROLES)), s: Session = Depends(db)) -> dict:
+    """The checker's view. A line still to be counted (or recounted) shows neither the book quantity nor earlier
+    answers — the recount is blind too. Two agreeing counts that differ from the book show both, for the cause."""
+    from omai.models import Item
+
     c = _count(s, cid)
-    return {"id": c.id, "status": c.status, "cutoff_at": c.cutoff_at.isoformat() if c.cutoff_at else None,
-            "lines": [{"id": l.id, "bin": l.bin, "sku": l.sku, "lot": l.lot, "book": l.book_qty, "status": l.status,
-                       "cause": l.cause, "results": [{"round": r.round, "by": r.counter_id, "qty": r.qty,
-                                                      "serials": r.serials} for r in l.results]} for l in c.lines]}
+    names = {i.sku: i.name for i in s.scalars(select(Item).where(Item.sku.in_({l.sku for l in c.lines})))}
+    approvals_by_line = {}
+    for a in s.scalars(select(Approval).where(Approval.status != "refused")):
+        if a.payload.get("count_id") == c.id:
+            approvals_by_line[a.payload.get("line_id")] = {"id": a.id, "status": a.status, "action": a.action}
+    people = {u.id: u.name for u in s.scalars(select(User))}
+    lines = []
+    for l in c.lines:
+        blind = l.status in BLIND_LINE
+        lines.append({"id": l.id, "bin": l.bin, "sku": l.sku, "name": names.get(l.sku, ""), "lot": l.lot,
+                      "status": l.status, "status_label": LINE_STATUS_UZ.get(l.status, l.status),
+                      "book": None if blind else l.book_qty, "cause": l.cause, "unlisted": l.unlisted,
+                      "approval": approvals_by_line.get(l.id),
+                      "results": [{"round": r.round, "by": people.get(r.counter_id, r.counter_id),
+                                   "qty": None if blind else r.qty, "serials": [] if blind else r.serials}
+                                  for r in sorted(l.results, key=lambda r: (r.round, r.at))]})
+    order = {"investigating": 0, "recount": 1, "pending": 2, "resolved": 3, "matched": 4}
+    lines.sort(key=lambda x: (order.get(x["status"], 5), x["bin"], x["sku"]))
+    return {"id": c.id, "location": c.location_code, "status": c.status,
+            "status_label": COUNT_STATUS_UZ.get(c.status, c.status),
+            "cutoff_at": c.cutoff_at.isoformat() if c.cutoff_at else None,
+            "counter": people.get(c.counter_id, ""), "checker": people.get(c.checker_id, ""),
+            "can_close": user.id != c.counter_id and all(l.status in ("matched", "resolved") for l in c.lines),
+            "lines": lines}
 
 
 class CauseIn(BaseModel):
@@ -437,7 +486,41 @@ def count_cause(cid: str, lid: int, body: CauseIn, user: User = Depends(need(Rol
 def count_adjust(cid: str, lid: int, user: User = Depends(need(Role.checker, Role.manager)),
                  s: Session = Depends(db)) -> dict:
     a = guard(counting.request_adjustment, s, _count(s, cid), lid, user)
+    from omai.notify import tell
+
+    for u in s.scalars(select(User).where(User.role.in_([r.value for r in APPROVER_ROLES]), User.active.is_(True),
+                                          User.id != user.id)):
+        tell(s, u, f"✍️ Тасдиқлаш керак: санашдаги фарқ, {a.payload['sku']} ({a.payload['loc']}). "
+                   f"Иш саҳифасида кўринг: {settings.public_url}/", dedupe_key=f"approval:{a.id}:{u.id}")
     return {"approval": a.id, "action": a.action, "value": a.value if Role(user.role) in COST_ROLES else None}
+
+
+ACTION_LABEL_UZ = {"adjustment": "қолдиққа қўшиш (ортиқча чиқди)", "write_off": "ҳисобдан чиқариш (кам чиқди)",
+                   "disposal": "утилизация"}
+
+
+@app.get("/approvals/open")
+def approvals_open(user: User = Depends(need(*APPROVER_ROLES)), s: Session = Depends(db)) -> list[dict]:
+    """Corrections waiting for a decision or to be carried out. Values only for the roles that see costs."""
+    from omai.models import Item
+
+    people = {u.id: u.name for u in s.scalars(select(User))}
+    out = []
+    for a in s.scalars(select(Approval).where(Approval.status.in_(["pending", "approved"]))
+                       .order_by(Approval.created_at)):
+        p = a.payload
+        item = s.get(Item, p.get("sku")) if p.get("sku") else None
+        blocked = ("сиз сўрагансиз" if a.requested_by == user.id else
+                   "сиз санагансиз" if user.id in (p.get("counted_by") or []) else None)
+        out.append({"id": a.id, "action": a.action, "action_label": ACTION_LABEL_UZ.get(a.action, a.action),
+                    "status": a.status, "reason": a.reason, "requested_by": people.get(a.requested_by, ""),
+                    "sku": p.get("sku"), "name": item.name if item else "", "loc": p.get("loc"), "bin": p.get("bin"),
+                    "book": p.get("book"), "counted": p.get("counted"), "diff": p.get("diff"),
+                    "value": a.value if Role(user.role) in COST_ROLES else None,
+                    "can_decide": a.status == "pending" and blocked is None, "blocked": blocked,
+                    "can_execute": a.status == "approved" and Role(user.role) in (Role.manager, Role.accountant,
+                                                                                    Role.owner)})
+    return out
 
 
 class DecideIn(BaseModel):

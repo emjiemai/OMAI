@@ -44,6 +44,7 @@ def test_builds_count_day(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "onec_login", "u")
     monkeypatch.setattr(settings, "mgmg_sap_reader_url", type(settings.mgmg_sap_reader_url)("postgresql://x"))
     monkeypatch.setattr(rehearsal, "getpass", lambda _prompt: "2468")
+    monkeypatch.setattr(rehearsal, "test_bot", lambda: "omai_test_bot")
     monkeypatch.setattr(load_master, "onec_snapshot", lambda: (
         {("cce7ceea-x", "r1"): 2}, [{"Ref_Key": "r1", "Code": "1", "Description": "Fenix", "Артикул": "010-1"}],
         {"cce7ceea-x": ("Основной склад", 1)}))
@@ -63,3 +64,17 @@ def test_builds_count_day(tmp_path, monkeypatch):
         c = s.scalar(select(Count))
         assert (c.kind, c.counter_id, c.checker_id, len(c.lines)) == ("baseline", "ombor", "tekshir", 1)
         assert s.get(Item, "010-1") is not None
+
+
+def test_refuses_the_production_bot(monkeypatch):
+    """A token whose bot has a webhook is the server's bot: refused before anything is built."""
+    import httpx
+
+    monkeypatch.setattr(settings, "omai_telegram_bot_token", type(settings.omai_telegram_bot_token)("123:abc"))
+    answers = {"getMe": {"ok": True, "result": {"username": "mgmomaibot"}},
+               "getWebhookInfo": {"ok": True, "result": {"url": "https://omai.test/telegram/webhook/x"}}}
+    monkeypatch.setattr(httpx, "get", lambda url, timeout: type("R", (), {"json": lambda self: answers[url.rsplit("/", 1)[1]]})())
+    with pytest.raises(SystemExit, match="production bot"):
+        rehearsal.test_bot()
+    answers["getWebhookInfo"] = {"ok": True, "result": {"url": ""}}
+    assert rehearsal.test_bot() == "mgmomaibot"

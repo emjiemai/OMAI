@@ -25,6 +25,28 @@ LINKS = {"01": "cce7ceea", "07": "61cc1d9b", "09": "0f127f40", "13": "5b2d6b42"}
 PEOPLE = (("boss", "Синов раҳбар", "owner"), ("ombor", "Синов омборчи", "staff"), ("tekshir", "Синов текширувчи", "checker"))
 
 
+def test_bot() -> str:
+    """The bot named by OMAI_TELEGRAM_BOT_TOKEN must be a test bot: one with a webhook belongs to a server (the
+    production OMAI bot), and polling it locally would only get 409. Read-only Telegram calls; the token isn't shown."""
+    import httpx
+
+    if not settings.telegram_configured or settings.telegram_token_is_company_bot:
+        raise SystemExit("Set OMAI_TELEGRAM_BOT_TOKEN in .env to a TEST bot's token (@BotFather → /newbot)")
+    base = f"https://api.telegram.org/bot{settings.omai_telegram_bot_token.get_secret_value()}"
+    try:
+        me = httpx.get(f"{base}/getMe", timeout=20).json()
+        hook = httpx.get(f"{base}/getWebhookInfo", timeout=20).json()
+    except httpx.HTTPError as exc:
+        raise SystemExit(f"Telegram not reachable ({type(exc).__name__})") from None
+    if not me.get("ok"):
+        raise SystemExit("Telegram refused OMAI_TELEGRAM_BOT_TOKEN: check the token in .env")
+    name = me["result"].get("username", "?")
+    if (hook.get("result") or {}).get("url"):
+        raise SystemExit(f"OMAI_TELEGRAM_BOT_TOKEN is @{name}, which a server uses (it has a webhook) — the "
+                         f"production bot. Create a test bot with @BotFather (/newbot) and put its token in .env.")
+    return name
+
+
 def main() -> None:
     url = settings.database_url
     if settings.environment == "production" or not url.startswith("sqlite") or not url.endswith("rehearsal.db"):
@@ -32,6 +54,8 @@ def main() -> None:
                          "  DATABASE_URL=sqlite:///rehearsal.db .venv/bin/python -m scripts.rehearsal")
     if not (settings.onec_configured and settings.mgmg_feed_configured):
         raise SystemExit("The local .env needs the 1C variables and MGMG_SAP_READER_URL (see the top of this file)")
+    bot = test_bot()
+    print(f"Test bot: @{bot}")
     pin = getpass("One PIN for the three test people (4+ digits): ")
     if not (pin.isdigit() and len(pin) >= 4) or pin != getpass("PIN again: "):
         raise SystemExit("PINs differ or too short")

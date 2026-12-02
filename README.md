@@ -55,6 +55,20 @@ gonna use it from there»):
 Staff: a task arrives with ▶ Бошлаш · 🆘 Ёрдам керак · ⚠ Муаммо · ✅ Топшириш (a form task opens the page; a check is
 confirmed with one tap). 🆘 / ⚠ ask for one line and pass it to the manager.
 
+### The work page's forms (Mini App)
+
+| Form | Who | What |
+| --- | --- | --- |
+| Blind count | the counter | codes and names, no quantities; 0 = counted empty, blank = not counted; **📥 Excel шакл / 📤 Excel юклаш** (the same blind form as a file — downloading or uploading it starts the count) |
+| Receiving | the lead | what arrived, good and damaged separately (blind: shortages are found by the server) |
+| Shelving | staff | item + shelf + quantity per scan |
+| Picking + handover | the lead | per order line: shelf (suggested, oldest first), quantity or serials → «Тердим»; then who received it → «Топширдим». While SAP / Billz are stale the handover is blocked and the managers get «🔓 Рухсат» in the bot (manual release for 2 hours, this order only — a name typed in the form is never enough) |
+| Transfer send / receive | source / destination | send: shelf + quantity; receive: blind, good and damaged separately; the rest stays in transit, flagged |
+| ➕ Янги → 🚚 Кўчириш яратиш | custodian, manager, owner | from (an OMAI warehouse), to, `артикул миқдор` lines → a task for the source's lead |
+| ➕ Янги → ↩ Қайтаришни қабул қилиш | staff, custodian, manager, owner | the original document (must be in OMAI), item, quantity, serial → quarantine; an inspection task; managers decide in the bot (✅ сотувга / ❌ шикастланган) or on the page |
+| ➕ Янги → 🔧 Техникка бериш | staff, custodian, manager, owner | item, shelf, quantity, serial → a technician / rented-out place (15, 16) with the day it comes back (a task reminds) |
+
+
 ## 2. What runs, and when (Asia/Tashkent)
 
 | When | What | Code |
@@ -195,14 +209,13 @@ production bot: the polling loop refuses a bot that has a webhook), `MGMG_SAP_RE
 * 1C: link each location to its 1C склад (four linked on 24.11: 01, 07, 09, 13); finance confirms
   `ONEC_STOCK_ACCOUNTS` and fixes the «Артикул» of items that don't carry the SAP code.
 * SAP: serials / batches, deliveries and returns need new gateway tools (+ HANA SELECT grants).
-* Pick / pack / dispatch and transfer forms on the work page (the API and rules exist; today they are confirmed in the
-  bot).
 * Camera/sensor counting and ML ranking are not built: rule-based controls first, as the spec says.
 
 ## 8. Change log (newest first)
 
 | Date | What changed |
 | --- | --- |
+| 2026-12-02 | **The rest of the work-page forms:** picking + handover (the manual release while data is stale is granted by a manager in the bot, `warehouse.grant_fallback` — no longer by a name in the form), transfer send / blind receipt / create, return intake + inspection (managers decide in the bot), goods to a technician, the count as Excel (blank blind form to download, filled one to upload). Endpoints `/orders/{ref}/form`, `/transfers/{id}/form`, `/places`, `/returns/open`, `/technician/issue`, `/counts/{id}/form.xlsx`. |
 | 2026-12-02 | **Like the company's system** (the owner): people and roles from mgmg-agents' Admin Bot (`omai/people.py`, `omai_feed.people()`); no /login, PINs or web admin page (`/admin`, `scripts/setup`, `demo`, `rehearsal` removed); the work pages are Telegram Mini Apps signed in by the Telegram account (`omai/webapp.py`); the manager's steps are bot taps instead of Render Shell scripts (`omai/master.py`: warehouses exist by themselves, switch to OMAI, start a count, shelves, shelving; `load_master` / `count_day` removed); approvals and order releases as bot cards; finished work accepted in the bot; questions in words (`omai/agent.py`, OpenRouter picks the action, code answers; keywords without a key); opening / closing checks only for places with a responsible person (240 unassigned ones cancelled); a person who never opened the bot isn't retried 8 times; new columns added by themselves at start. |
 | 2026-11-30 | Count review on the work page; SAP movements at OMAI-run warehouses → receive tasks; rehearsal (removed 02.12). |
 | 2026-11-27 | SAP open sales orders → dispatch orders «SAP <DocNum>» waiting for release (`omai_feed.sap_orders`). |

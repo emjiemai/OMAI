@@ -35,7 +35,7 @@ def tell(s: Session, user: User | None, text: str, buttons: list[list[dict]] | N
 
 # Tasks done on a form (blind count, receiving, shelving): «Топшириш» opens the work page inside Telegram (a Mini App,
 # signed in by the Telegram account — omai/webapp.py). Everything else is confirmed with one tap.
-FORM_KINDS = {"count", "recount", "receive", "shelving"}
+FORM_KINDS = {"count", "recount", "receive", "shelving", "pick", "transfer_out", "transfer_in", "inspect_return"}
 
 
 def webapp_button(text: str, path: str = "/") -> dict:

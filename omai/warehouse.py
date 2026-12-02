@@ -323,6 +323,8 @@ def dispatch(s: Session, *, order_ref: str, actor: User, handover: dict, manual_
     if order.release_status != "approved":
         problems.append("чиқаришга CASH / тасдиқловчи рухсат бермаган (release not authorised)")
     stale = stale_critical(s)
+    if stale and manual_override_by is None:
+        manual_override_by = fallback_granter(s, order_ref, actor)
     if stale:
         if manual_override_by is not None and Role(manual_override_by.role) in (Role.manager, Role.owner) \
                 and manual_override_by.id != actor.id:
@@ -361,6 +363,33 @@ def dispatch(s: Session, *, order_ref: str, actor: User, handover: dict, manual_
     order.status, order.handover_evidence = "dispatched", {**handover, "by": actor.id, "at": now_utc().isoformat()}
     resolve_exception(s, "release_blocked", order_ref, "dispatched")
     return {"movement": res.movement.id, "created": res.created}
+
+
+FALLBACK_HOURS = 2
+
+
+def grant_fallback(s: Session, order_ref: str, manager: User) -> None:
+    """A manager / the owner allows a manual release while critical data is stale (the controlled fallback). Valid
+    for ``FALLBACK_HOURS``, for this order, for someone else's dispatch — granted in the bot, so nobody can claim a
+    manager's name in a form."""
+    if Role(manager.role) not in (Role.manager, Role.owner):
+        raise StockError("қўлда чиқаришга фақат менежер ёки раҳбар рухсат беради")
+    audit(s, manager.id, "dispatch.fallback_granted", order_ref)
+
+
+def fallback_granter(s: Session, order_ref: str, actor: User) -> User | None:
+    from omai.models import AuditLog
+
+    since = now_utc() - timedelta(hours=FALLBACK_HOURS)
+    for row in s.scalars(select(AuditLog).where(AuditLog.action == "dispatch.fallback_granted",
+                                                AuditLog.ref == order_ref).order_by(AuditLog.at.desc())):
+        at = row.at if row.at.tzinfo else row.at.replace(tzinfo=since.tzinfo)
+        if at < since:
+            break
+        u = s.get(User, row.actor_id) if row.actor_id else None
+        if u is not None and u.active and u.id != actor.id:
+            return u
+    return None
 
 
 # ----------------------------------------------------------------- transfers

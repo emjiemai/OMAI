@@ -288,16 +288,19 @@ def pick(order_ref: str, body: ScansIn, user: User = Depends(current_user), s: S
 
 class DispatchIn(BaseModel):
     handover: dict
-    manual_override_by: str | None = None
 
 
 @app.post("/orders/{order_ref}/dispatch")
 def dispatch(order_ref: str, body: DispatchIn, user: User = Depends(current_user), s: Session = Depends(db)) -> dict:
-    override = s.get(User, body.manual_override_by) if body.manual_override_by else None
+    """Handover. While critical data is stale it is blocked unless a manager allowed a manual release in the bot
+    (``warehouse.grant_fallback``) — a name typed in a form is never enough."""
     try:
-        return warehouse.dispatch(s, order_ref=order_ref, actor=user, handover=body.handover,
-                                  manual_override_by=override)
+        return warehouse.dispatch(s, order_ref=order_ref, actor=user, handover=body.handover)
     except StockError as exc:
+        if "эскирган" in str(exc):
+            from omai.telegram_bot import ask_fallback
+
+            ask_fallback(s, order_ref, user)
         s.commit()   # keep the block record and the escalation
         raise HTTPException(409, str(exc)) from exc
 
@@ -324,7 +327,17 @@ class TransferIn(BaseModel):
 @app.post("/transfers")
 def transfer_create(body: TransferIn, user: User = Depends(need(Role.manager, Role.owner, Role.custodian)),
                     s: Session = Depends(db)) -> dict:
-    t = guard(warehouse.create_transfer, s, **body.model_dump())
+    data = body.model_dump()
+    if not data.get("assignee_id"):   # the page doesn't pick a person: whoever answers for the source place
+        from omai.models import Location
+        from omai.routine import _lead
+
+        loc = s.get(Location, data["from_loc"])
+        lead = _lead(s, loc) if loc is not None else None
+        data["assignee_id"] = lead.id if lead else None
+    if not data["lines"]:
+        raise HTTPException(400, "товар йўқ")
+    t = guard(warehouse.create_transfer, s, **data)
     return {"id": t.id, "status": t.status}
 
 
@@ -350,6 +363,9 @@ class ReturnIn(BaseModel):
 @app.post("/returns")
 def return_open(body: ReturnIn, user: User = Depends(current_user), s: Session = Depends(db)) -> dict:
     rc = guard(warehouse.open_return, s, actor=user, **body.model_dump())
+    from omai.telegram_bot import notify_return
+
+    notify_return(s, rc, user)   # managers get ✅ сотувга / ❌ шикастланган in Telegram
     return {"id": rc.id, "status": rc.status}
 
 
@@ -358,6 +374,101 @@ def return_decide(rid: str, decision: str, user: User = Depends(need(Role.manage
                   s: Session = Depends(db)) -> dict:
     rc = guard(warehouse.decide_return, s, return_id=rid, accept=decision == "accept", approver=user)
     return {"id": rc.id, "status": rc.status}
+
+
+# ----------------------------------------------------------------- forms for picking, transfers, returns (02.12)
+def _names(s: Session, skus) -> dict:
+    from omai.models import Item
+
+    return {i.sku: i for i in s.scalars(select(Item).where(Item.sku.in_(set(skus))))} if skus else {}
+
+
+@app.get("/places")
+def places(user: User = Depends(current_user), s: Session = Depends(db)) -> list[dict]:
+    """Where stock can be: OMAI's warehouses first, technicians, then the rest (codes and names)."""
+    from omai import master
+
+    return [{"code": loc.code, "name": loc.name, "kind": loc.kind, "omai": loc.movement_source == "omai"}
+            for loc in master.warehouses(s)]
+
+
+@app.get("/orders/{order_ref}/form")
+def order_form(order_ref: str, user: User = Depends(current_user), s: Session = Depends(db)) -> dict:
+    """What to pick for an order: each line, how many are already packed, and where to take them (FIFO / FEFO)."""
+    from omai.models import DispatchOrder
+
+    o = s.scalar(select(DispatchOrder).where(DispatchOrder.order_ref == order_ref))
+    if o is None:
+        raise HTTPException(404, "буюртма топилмади")
+    items = _names(s, [ln["sku"] for ln in o.lines])
+    lines = []
+    for ln in o.lines:
+        it = items.get(ln["sku"])
+        packed = balance(s, sku=ln["sku"], loc=o.location_code, bin_=warehouse.PACK, cond="saleable")
+        lines.append({"sku": ln["sku"], "name": it.name if it else "", "qty": ln["qty"], "packed": packed,
+                      "serials": bool(it and it.serial_tracked),
+                      "plan": warehouse.pick_plan(s, ln["sku"], o.location_code, max(ln["qty"] - packed, 0))})
+    return {"order_ref": o.order_ref, "location": o.location_code, "status": o.status,
+            "release": o.release_status, "lines": lines}
+
+
+@app.get("/transfers/{tid}/form")
+def transfer_form(tid: str, user: User = Depends(current_user), s: Session = Depends(db)) -> dict:
+    """The source sees what to send and where to take it; the destination sees what to expect — codes and names,
+    without quantities (a blind receipt: shortages are found by the server)."""
+    from omai.models import Transfer
+
+    t = s.get(Transfer, tid)
+    if t is None:
+        raise HTTPException(404, "кўчириш топилмади")
+    items = _names(s, [ln["sku"] for ln in t.lines])
+    receiving = t.status in ("in_transit", "partial")
+    lines = []
+    for ln in t.lines:
+        it = items.get(ln["sku"])
+        row = {"sku": ln["sku"], "name": it.name if it else "", "serials": bool(it and it.serial_tracked)}
+        if not receiving:
+            row["qty"] = ln.get("qty", 1)
+            row["plan"] = warehouse.pick_plan(s, ln["sku"], t.from_loc, float(ln.get("qty", 1)))
+        lines.append(row)
+    return {"id": t.id, "from": t.from_loc, "to": t.to_loc, "status": t.status, "step": "in" if receiving else "out",
+            "lines": lines}
+
+
+@app.get("/returns/open")
+def returns_open(user: User = Depends(need(Role.manager, Role.owner)), s: Session = Depends(db)) -> list[dict]:
+    from omai.models import ReturnCase
+
+    rows = s.scalars(select(ReturnCase).where(ReturnCase.status == "quarantine")).all()
+    items = _names(s, [r.sku for r in rows])
+    return [{"id": r.id, "sku": r.sku, "name": items[r.sku].name if r.sku in items else "", "lot": r.lot, "qty": r.qty,
+             "location": r.location_code, "doc": r.original_doc, "kind": r.kind} for r in rows]
+
+
+class TechIssueIn(BaseModel):
+    sku: str
+    qty: float
+    from_loc: str
+    from_bin: str = ""
+    technician_loc: str
+    days: int = 7
+    serial: str = ""
+
+
+@app.post("/technician/issue")
+def technician_issue(body: TechIssueIn, user: User = Depends(need(Role.staff, Role.custodian, Role.manager, Role.owner)),
+                     s: Session = Depends(db)) -> dict:
+    """Goods given to a technician (or rented out): they leave the shelf for the technician's place, with the date
+    they are expected back (a task then reminds)."""
+    from datetime import timedelta
+    import uuid
+
+    if not 0 < body.days <= 90:
+        raise HTTPException(400, "қайтиш муддати 1–90 кун")
+    return guard(warehouse.issue_to_technician, s, sku=body.sku.strip(), qty=body.qty, from_loc=body.from_loc,
+                 from_bin=body.from_bin.strip().upper(), technician_loc=body.technician_loc,
+                 expected_back=now_utc() + timedelta(days=body.days), actor=user, lot=body.serial.strip(),
+                 ref=uuid.uuid4().hex[:12])
 
 
 # ----------------------------------------------------------------- counts
@@ -415,6 +526,22 @@ def count_submit(cid: str, body: CountEntries, user: User = Depends(current_user
     return guard(counting.submit, s, _count(s, cid), user, body.entries)
 
 
+@app.get("/counts/{cid}/form.xlsx")
+def count_form_xlsx(cid: str, user: User = Depends(user_from_query), s: Session = Depends(db)) -> Response:
+    """The blind form as Excel (line_id, bin, sku, name, lot, qty — qty empty): count on paper or in Excel, then upload
+    it. No book quantity in the file."""
+    c = _count(s, cid)
+    if c.status == "open" and user.id == c.counter_id:
+        counting.start(s, c)                           # the counter taking the form = the cutoff, like the page
+    form = counting.blind_form(c)
+    names = {k: v.name for k, v in _names(s, [f["sku"] for f in form]).items()}
+    rows = [{"line_id": f["line_id"], "bin": f["bin"], "sku": f["sku"], "name": names.get(f["sku"], ""),
+             "lot": f["lot"], "qty": None} for f in form]
+    return Response(insights.excel(rows, sheet="Count"),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f"attachment; filename=omai-count-{c.location_code}-{cid[:8]}.xlsx"})
+
+
 @app.post("/counts/{cid}/import")
 async def count_import(cid: str, file: UploadFile = File(...), user: User = Depends(current_user),
                        s: Session = Depends(db)) -> dict:
@@ -428,8 +555,18 @@ async def count_import(cid: str, file: UploadFile = File(...), user: User = Depe
     head = [str(h or "").strip().lower() for h in rows[0]]
     entries = [{k: v for k, v in zip(head, r)} for r in rows[1:] if any(v is not None for v in r)]
     for e in entries:
-        e["lot"] = str(e.get("lot") or "")
-    return guard(counting.submit, s, _count(s, cid), user, entries)
+        e["lot"], e["bin"] = str(e.get("lot") or ""), str(e.get("bin") or "")
+        if e.get("line_id") not in (None, ""):
+            e["line_id"] = int(e["line_id"])           # our own form: matched by line
+        else:
+            e.pop("line_id", None)
+        if e.get("qty") in ("", None):
+            e["qty"] = None                            # blank = not counted, 0 = counted empty
+        e.pop("name", None)
+    c = _count(s, cid)
+    if c.status == "open" and user.id == c.counter_id:
+        counting.start(s, c)
+    return guard(counting.submit, s, c, user, entries)
 
 
 @app.post("/counts/{cid}/evaluate")

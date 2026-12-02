@@ -20,6 +20,8 @@
   input { font:inherit; padding:10px; border-radius:8px; border:1px solid var(--line); width:100%; background:var(--card); color:var(--ink) }
   table { width:100%; border-collapse:collapse } td { padding:6px 4px; border-bottom:1px solid var(--line) }
   td input { width:90px } td input.wide { width:100% }
+  select, textarea { font:inherit; padding:10px; border-radius:8px; border:1px solid var(--line); width:100%; background:var(--card); color:var(--ink) }
+  label.btn span { display:inline-block; padding:10px 12px; border-radius:8px; border:1px solid var(--line); margin:4px 4px 0 0; min-height:44px; cursor:pointer }
 </style>
 </head>
 <body>
@@ -79,6 +81,8 @@ async function tasksView() {
   const r = me ? me.role : null;   // only the lists this role may see (no needless 403s)
   if (!r || ['checker', 'manager', 'accountant', 'owner'].includes(r)) await countsSection();
   if (!r || ['manager', 'accountant', 'owner'].includes(r)) await approvalsSection();
+  if (!r || ['manager', 'owner'].includes(r)) await returnsSection();
+  actionsCard(r);
   if (!list.length) app.appendChild($('<div class="card muted">Очиқ топшириқ йўқ. Раҳмат.</div>'));
   for (const t of list) {
     const due = when(t.deadline);
@@ -99,6 +103,9 @@ async function act(t, a) {
     if (a === 'submit' && (t.kind === 'count' || t.kind === 'recount') && t.ref) return countView(t);
     if (a === 'submit' && t.kind === 'shelving' && t.location) return shelvingView(t);
     if (a === 'submit' && t.kind === 'receive' && t.ref) return receiveView(t);
+    if (a === 'submit' && t.kind === 'pick' && t.ref) return pickView(t);
+    if (a === 'submit' && (t.kind === 'transfer_out' || t.kind === 'transfer_in') && t.ref) return transferView(t);
+    if (a === 'submit' && t.kind === 'inspect_return') return inspectView(t);
     if (a === 'help' || a === 'problem' || a === 'submit') return noteView(t, a);
     await api(`/tasks/${t.id}/${a}`, { method:'POST', body: JSON.stringify({ note: '', evidence: null }) });
     tasksView();
@@ -134,8 +141,21 @@ async function countView(t) {
       <td><input data-line="${f.line_id}" inputmode="decimal"></td><td><input data-serials="${f.line_id}" placeholder="серия рақамлари"></td></tr>`).join('')}</table>
     <p class="muted">Рўйхатда йўқ нарса топдингизми? Ячейка, артикул, миқдор:</p>
     <input id="extra" placeholder="G01 GARMIN-123 2">
-    <button class="primary" id="send">Санашни топшириш</button> <button id="back">Орқага</button></div>`;
+    <button class="primary" id="send">Санашни топшириш</button> <button id="back">Орқага</button>
+    <p class="muted">Ёки Excel'да: шаклни юклаб олинг, тўлдиринг (qty: 0 = бўш, бўш катак = саналмаган) ва юкланг.</p>
+    <button id="xlget">📥 Excel шакл</button> <label class="btn"><input type="file" id="xlput" accept=".xlsx" hidden><span>📤 Excel юклаш</span></label></div>`;
   document.getElementById('back').onclick = tasksView;
+  document.getElementById('xlget').onclick = () => download(`/counts/${cid}/form.xlsx`, `omai-count-${cid.slice(0, 8)}.xlsx`);
+  document.getElementById('xlput').onchange = async (ev) => {
+    const f = ev.target.files[0]; if (!f) return;
+    const fd = new FormData(); fd.append('file', f);
+    try {
+      const r = await fetch(`/counts/${cid}/import`, { method:'POST', headers: { Authorization: 'Bearer ' + token }, body: fd });
+      const b = await r.json().catch(() => ({})); if (!r.ok) throw new Error(b.detail || r.statusText);
+      await api(`/tasks/${t.id}/submit`, { method:'POST', body: JSON.stringify({ evidence: { count: cid, excel: f.name } }) });
+      say('Excel қабул қилинди. Раҳмат!'); tasksView();
+    } catch (e) { say(e.message); }
+  };
   document.getElementById('send').onclick = async () => {
     const entries = form.map(f => {
       const v = document.querySelector(`[data-line="${f.line_id}"]`).value.trim();
@@ -302,6 +322,185 @@ async function approvalsSection() {
     if (!await ask('Тасдиқланган тузатиш OMAI қолдиғига киритилади. SAP\'да ҳужжатни бухгалтерия алоҳида киритади. Давом этамизми?')) return;
     act(() => api(`/approvals/${b.dataset.ex}/execute`, { method:'POST' }));
   });
+  app.appendChild(c);
+}
+
+// ---------------------------------------------------------------- downloads inside Telegram (02.12)
+function download(path, name) {
+  const url = location.origin + path + (path.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(token);
+  if (TG && TG.downloadFile && TG.initData) { try { TG.downloadFile({ url, file_name: name }); return; } catch (e) {} }
+  window.open(url, '_blank');
+}
+const scansOf = (rows) => rows.flatMap(x => x.sn.length ? x.sn.map(sn => ({ sku: x.sku, qty: 1, bin: x.bin, serial: sn }))
+  : (x.qty > 0 ? [{ sku: x.sku, qty: x.qty, bin: x.bin }] : []));
+
+// ---------------------------------------------------------------- picking and handover
+async function pickView(t, note) {
+  const ref = t.ref.slice('order:'.length);
+  let o; try { o = await api(`/orders/${encodeURIComponent(ref)}/form`); } catch (e) { say(e.message); return tasksView(); }
+  const done = o.lines.every(l => l.packed + 1e-9 >= l.qty);
+  app.innerHTML = `<div class="card"><b>${esc(t.title)}</b>
+    <p class="muted">${esc(o.location)} · рухсат: ${o.release === 'approved' ? 'берилган' : o.release === 'refused' ? '<span class="over">рад этилган</span>' : 'кутилмоқда'}.
+    Ячейкадан олинг (аввал эскиси), ячейка ва миқдорни ёзинг; серияли товарда серия рақамларини сканерланг.</p>
+    <div id="note" class="${note && note.bad ? 'over' : 'muted'}">${esc(note ? note.text : '')}</div>
+    <table>${o.lines.map((l, i) => `<tr><td>${esc(l.sku)}<br><span class="muted">${esc(l.name)}</span><br>
+      <span class="muted">керак ${num(l.qty)} · терилди ${num(l.packed)}${l.plan.length ? ' · олинг: ' + l.plan.map(p => esc(p.bin || 'жавонсиз') + ' ' + num(p.qty)).join(', ') : ''}</span></td>
+      <td><input data-bin="${i}" value="${esc(l.plan[0] ? l.plan[0].bin : '')}" placeholder="ячейка"></td>
+      <td>${l.serials ? `<input data-sn="${i}" class="wide" placeholder="серия рақамлари">` : `<input data-qty="${i}" inputmode="decimal" placeholder="миқдор">`}</td></tr>`).join('')}</table>
+    <button class="primary" id="pick">Тердим</button> <button id="back">Орқага</button></div>
+    ${done ? `<div class="card"><b>Топшириш</b><p class="muted">Ҳаммаси терилди. Ким қабул қилди (исм, телефон ёки ҳужжат)?</p>
+      <input id="who" placeholder="Қабул қилувчи"><br><br><input id="hnote" placeholder="Изоҳ (ихтиёрий)"><br><br>
+      <button class="primary" id="hand">Топширдим</button></div>` : ''}`;
+  document.getElementById('back').onclick = tasksView;
+  document.getElementById('pick').onclick = async () => {
+    const val = (a, i) => { const el = app.querySelector(`[data-${a}="${i}"]`); return el ? el.value.trim() : ''; };
+    const rows = o.lines.map((l, i) => ({ sku: l.sku, bin: val('bin', i).toUpperCase(), qty: Number(val('qty', i) || 0),
+      sn: val('sn', i) ? val('sn', i).split(/\s+/) : [] }));
+    const scans = scansOf(rows);
+    if (!scans.length) return pickView(t, { text: 'Ҳеч нарса ёзилмади.', bad: true });
+    try { await api(`/orders/${encodeURIComponent(ref)}/pick`, { method:'POST', body: JSON.stringify({ scans }) }); pickView(t, { text: 'Сақланди.' }); }
+    catch (e) { pickView(t, { text: e.message, bad: true }); }
+  };
+  const hand = document.getElementById('hand');
+  if (hand) hand.onclick = async () => {
+    const who = document.getElementById('who').value.trim();
+    if (!who) return say('Ким қабул қилганини ёзинг.');
+    try {
+      await api(`/orders/${encodeURIComponent(ref)}/dispatch`, { method:'POST', body: JSON.stringify({ handover: { received_by: who, note: document.getElementById('hnote').value.trim() } }) });
+      await api(`/tasks/${t.id}/submit`, { method:'POST', body: JSON.stringify({ evidence: { order: ref, received_by: who } }) });
+      say('Топширилди. Раҳмат!'); tasksView();
+    } catch (e) { pickView(t, { text: e.message + (e.message.includes('эскирган') ? ' Менежерга рухсат сўралди — рухсат келгач қайта босинг.' : ''), bad: true }); }
+  };
+}
+
+// ---------------------------------------------------------------- transfers: send, receive (blind), create
+async function transferView(t, note) {
+  const tid = t.ref.slice('transfer:'.length);
+  let d; try { d = await api(`/transfers/${tid}/form`); } catch (e) { say(e.message); return tasksView(); }
+  const out = d.step === 'out';
+  app.innerHTML = `<div class="card"><b>${esc(t.title)}</b>
+    <p class="muted">${esc(d.from)} → ${esc(d.to)}. ${out ? 'Ячейкадан олиб жўнатинг: ячейка ва миқдорни ёзинг.' : 'Келганини санаб ёзинг: бутун ва шикастланган алоҳида (кутилган миқдор кўрсатилмайди).'}</p>
+    <div id="note" class="${note && note.bad ? 'over' : 'muted'}">${esc(note ? note.text : '')}</div>
+    <table>${d.lines.map((l, i) => `<tr><td>${esc(l.sku)}<br><span class="muted">${esc(l.name)}${out ? ' · ' + num(l.qty) + ' та' + (l.plan && l.plan.length ? ' · олинг: ' + l.plan.map(p => esc(p.bin || 'жавонсиз') + ' ' + num(p.qty)).join(', ') : '') : ''}</span></td>
+      ${out ? `<td><input data-bin="${i}" value="${esc(l.plan && l.plan[0] ? l.plan[0].bin : '')}" placeholder="ячейка"></td>` : `<td><input data-bad="${i}" inputmode="decimal" placeholder="шикаст"></td>`}
+      <td>${l.serials ? `<input data-sn="${i}" class="wide" placeholder="серия рақамлари">` : `<input data-qty="${i}" inputmode="decimal" placeholder="${out ? 'миқдор' : 'бутун'}">`}</td></tr>`).join('')}</table>
+    <button class="primary" id="go">${out ? 'Жўнатдим' : 'Қабул қилдим'}</button> <button id="back">Орқага</button></div>`;
+  document.getElementById('back').onclick = tasksView;
+  document.getElementById('go').onclick = async () => {
+    const val = (a, i) => { const el = app.querySelector(`[data-${a}="${i}"]`); return el ? el.value.trim() : ''; };
+    const rows = d.lines.map((l, i) => ({ sku: l.sku, bin: out ? val('bin', i).toUpperCase() : '', qty: Number(val('qty', i) || 0),
+      sn: val('sn', i) ? val('sn', i).split(/\s+/) : [] }));
+    const scans = scansOf(rows);
+    if (!out) d.lines.forEach((l, i) => { const bad = Number(val('bad', i) || 0); if (bad > 0) scans.push({ sku: l.sku, qty: bad, damaged: true }); });
+    if (!scans.length) return transferView(t, { text: 'Ҳеч нарса ёзилмади.', bad: true });
+    try {
+      const r = await api(`/transfers/${tid}/${out ? 'dispatch' : 'receive'}`, { method:'POST', body: JSON.stringify({ scans }) });
+      say(out ? 'Жўнатилди: товар йўлда.' : (r.status === 'received' ? 'Ҳаммаси қабул қилинди. Раҳмат!' : `Қабул қилинди. Ҳали йўлда: ${num(r.in_transit)}.`));
+      tasksView();
+    } catch (e) { transferView(t, { text: e.message, bad: true }); }
+  };
+}
+
+async function placesSelect(id, filter, chosen) {
+  const list = (await api('/places')).filter(filter);
+  return `<select id="${id}">${list.map(p => `<option value="${esc(p.code)}" ${p.code === chosen ? 'selected' : ''}>${esc(p.code)} — ${esc(p.name)}</option>`).join('')}</select>`;
+}
+
+async function newTransferView(note) {
+  app.innerHTML = `<div class="card"><b>🚚 Янги кўчириш</b>
+    <div id="note" class="${note && note.bad ? 'over' : 'muted'}">${esc(note ? note.text : '')}</div>
+    <p class="muted">Қаердан (OMAI юритаётган омбор):</p>${await placesSelect('from', p => p.omai, me && me.location)}
+    <p class="muted">Қаерга:</p>${await placesSelect('to', p => true)}
+    <p class="muted">Товарлар — ҳар қаторда артикул ва миқдор, масалан: <code>010-02810-10 2</code></p>
+    <textarea id="lines" rows="5" style="width:100%"></textarea><br>
+    <button class="primary" id="go">Яратиш</button> <button id="back">Орқага</button></div>`;
+  document.getElementById('back').onclick = tasksView;
+  document.getElementById('go').onclick = async () => {
+    const lines = document.getElementById('lines').value.split('\n').map(x => x.trim().split(/\s+/)).filter(x => x[0])
+      .map(x => ({ sku: x[0], qty: Number(x[1] || 1) }));
+    if (!lines.length) return newTransferView({ text: 'Товар ёзинг.', bad: true });
+    try {
+      await api('/transfers', { method:'POST', body: JSON.stringify({ from_loc: document.getElementById('from').value, to_loc: document.getElementById('to').value, lines }) });
+      say('Кўчириш яратилди: омборчига топшириқ кетди.'); tasksView();
+    } catch (e) { newTransferView({ text: e.message, bad: true }); }
+  };
+}
+
+// ---------------------------------------------------------------- returns and technicians
+async function returnView(note) {
+  app.innerHTML = `<div class="card"><b>↩ Қайтаришни қабул қилиш</b>
+    <div id="note" class="${note && note.bad ? 'over' : 'muted'}">${esc(note ? note.text : '')}</div>
+    <p class="muted">Асл ҳужжат (буюртма, SAP ёки Billz рақами — OMAI'да бўлиши керак), товар, миқдор, серия.</p>
+    <input id="doc" placeholder="Асл ҳужжат, масалан SAP 1501"><br><br><input id="sku" placeholder="Артикул"><br><br>
+    <input id="qty" inputmode="decimal" placeholder="Миқдор" value="1"><br><br><input id="sn" placeholder="Серия рақами (бўлса)"><br><br>
+    <select id="kind"><option value="customer">мижоздан</option><option value="technician">техникдан</option><option value="supplier">таъминотчига</option></select><br><br>
+    ${await placesSelect('loc', p => p.omai, me && me.location)}<br><br>
+    <button class="primary" id="go">Қабул қилдим (карантинга)</button> <button id="back">Орқага</button></div>`;
+  document.getElementById('back').onclick = tasksView;
+  document.getElementById('go').onclick = async () => {
+    const v = id => document.getElementById(id).value.trim();
+    try {
+      await api('/returns', { method:'POST', body: JSON.stringify({ original_doc: v('doc'), sku: v('sku'), qty: Number(v('qty') || 1),
+        location: v('loc'), serial: v('sn'), kind: v('kind') }) });
+      say('Қабул қилинди: карантинда. Текшириш топшириғи сизга, қарор менежерда.'); tasksView();
+    } catch (e) { returnView({ text: e.message, bad: true }); }
+  };
+}
+
+function inspectView(t) {
+  app.innerHTML = `<div class="card"><b>${esc(t.title)}</b><p class="muted">Текшириб ёзинг: ҳолати, комплектлиги. Қарорни менежер беради.</p>
+    <input id="note" placeholder="Нима кўрдингиз"><br><br>
+    <select id="prop"><option value="saleable">сотувга яроқли</option><option value="damaged">шикастланган</option></select><br><br>
+    <button class="primary" id="go">Текширдим</button> <button id="back">Орқага</button></div>`;
+  document.getElementById('back').onclick = tasksView;
+  document.getElementById('go').onclick = async () => {
+    const note = document.getElementById('note').value.trim();
+    if (!note) return say('Нима кўрганингизни ёзинг.');
+    try { await api(`/tasks/${t.id}/submit`, { method:'POST', body: JSON.stringify({ evidence: { note, proposal: document.getElementById('prop').value } }) }); tasksView(); }
+    catch (e) { say(e.message); }
+  };
+}
+
+async function techView(note) {
+  app.innerHTML = `<div class="card"><b>🔧 Техникка бериш</b>
+    <div id="note" class="${note && note.bad ? 'over' : 'muted'}">${esc(note ? note.text : '')}</div>
+    <p class="muted">Қаердан:</p>${await placesSelect('from', p => p.omai, me && me.location)}<br><br>
+    <input id="bin" placeholder="Ячейка (жавонсиз бўлса бўш)"><br><br><input id="sku" placeholder="Артикул"><br><br>
+    <input id="qty" inputmode="decimal" placeholder="Миқдор" value="1"><br><br><input id="sn" placeholder="Серия рақами (бўлса)"><br><br>
+    <p class="muted">Кимга / қаерга:</p>${await placesSelect('tech', p => p.kind === 'technician')}<br><br>
+    <input id="days" inputmode="numeric" value="7" placeholder="Неча кунда қайтади"><br><br>
+    <button class="primary" id="go">Бердим</button> <button id="back">Орқага</button></div>`;
+  document.getElementById('back').onclick = tasksView;
+  document.getElementById('go').onclick = async () => {
+    const v = id => document.getElementById(id).value.trim();
+    try {
+      await api('/technician/issue', { method:'POST', body: JSON.stringify({ sku: v('sku'), qty: Number(v('qty') || 1), from_loc: v('from'),
+        from_bin: v('bin'), technician_loc: v('tech'), days: Number(v('days') || 7), serial: v('sn') }) });
+      say('Берилди: қайтиш куни эслатилади.'); tasksView();
+    } catch (e) { techView({ text: e.message, bad: true }); }
+  };
+}
+
+async function returnsSection() {
+  let list; try { list = await api('/returns/open'); } catch (e) { return; }
+  if (!list.length) return;
+  const c = $(`<div class="card"><b>Қайтаришлар (карантинда)</b>${list.map(x => `<div style="margin-top:8px">${esc(x.sku)} <span class="muted">${esc(x.name)}</span> × ${num(x.qty)}${x.lot ? ' · ' + esc(x.lot) : ''}
+    <div class="muted">${esc(x.location)} · ${esc(x.doc)}</div>
+    <button class="primary" data-ok="${x.id}">Сотувга қайтариш</button><button data-no="${x.id}">Шикастланган</button></div>`).join('')}</div>`);
+  const go = async (id, d) => { try { await api(`/returns/${id}/${d}`, { method:'POST' }); } catch (e) { say(e.message); } tasksView(); };
+  c.querySelectorAll('[data-ok]').forEach(b => b.onclick = () => go(b.dataset.ok, 'accept'));
+  c.querySelectorAll('[data-no]').forEach(b => b.onclick = () => go(b.dataset.no, 'reject'));
+  app.appendChild(c);
+}
+
+function actionsCard(r) {
+  const can = (roles) => !r || roles.includes(r);
+  const btns = [];
+  if (can(['staff', 'custodian', 'manager', 'owner'])) btns.push(['ret', '↩ Қайтаришни қабул қилиш'], ['tech', '🔧 Техникка бериш']);
+  if (can(['custodian', 'manager', 'owner'])) btns.push(['tr', '🚚 Кўчириш яратиш']);
+  if (!btns.length) return;
+  const c = $(`<div class="card"><b>Янги</b><div>${btns.map(([k, t]) => `<button data-k="${k}">${t}</button>`).join('')}</div></div>`);
+  c.querySelectorAll('[data-k]').forEach(b => b.onclick = () => ({ ret: returnView, tech: techView, tr: newTransferView })[b.dataset.k]());
   app.appendChild(c);
 }
 

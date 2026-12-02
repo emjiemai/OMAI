@@ -600,6 +600,22 @@ def _callback(s: Session, cq: dict) -> None:
                                    note=f"📥 Жойлаштириш топшириғи {escape(who.name)} га юборилди ({escape(t.title)}).")
         if head == "ap" and len(parts) == 2 and r in APPROVER_ROLES:
             return _approval_button(s, chat, user, parts[0], parts[1], edit)
+        if head == "rt" and len(parts) == 2 and r in LEADS:
+            from omai.models import ReturnCase
+
+            rc = s.get(ReturnCase, parts[0])
+            if rc is None or rc.status != "quarantine":
+                return _reply(s, chat, "Бу қайтариш бўйича қарор аллақачон қилинган.", edit=edit)
+            warehouse.decide_return(s, return_id=rc.id, accept=parts[1] == "ok", approver=user)
+            return _reply(s, chat, f"↩ {escape(rc.sku)} × {rc.qty:g}: " + ("сотувга қайтарилди." if parts[1] == "ok"
+                                                                          else "шикастланган деб белгиланди."), edit=edit)
+        if head == "fb" and parts and r in LEADS:
+            o = s.get(DispatchOrder, parts[0])
+            if o is None:
+                return _reply(s, chat, "Буюртма топилмади.", edit=edit)
+            warehouse.grant_fallback(s, o.order_ref, user)
+            return _reply(s, chat, f"🔓 {escape(o.order_ref)}: 2 соат ичида қўлда чиқаришга рухсат берилди. Омборчи "
+                                   "иш саҳифасида «Топширдим» тугмасини қайта босади.", edit=edit)
         if head == "rl" and len(parts) == 2 and r in RELEASERS:
             o = s.get(DispatchOrder, parts[0])
             if o is None or o.release_status != "pending":
@@ -662,6 +678,37 @@ def notify_approvers(s: Session, a: Approval, requester: User) -> int:
         n += 1
     if n == 0:
         raise_exception(s, "no_approver", a.id, f"{a.id[:8]}: тузатишни тасдиқлайдиган одам йўқ", severity="high")
+    return n
+
+
+def notify_return(s: Session, rc, opener: User) -> int:
+    """A return taken in (quarantined): managers / the owner decide in Telegram — back to sale or damaged."""
+    item = s.get(Item, rc.sku)
+    text = (f"↩ <b>Қайтарилди</b>: {escape(rc.sku)} {escape(item.name if item else '')} × {rc.qty:g}"
+            + (f", серия {escape(rc.lot)}" if rc.lot else "") + f"\n{escape(rc.location_code)} · ҳужжат "
+            f"{escape(rc.original_doc)} · қабул қилди: {escape(opener.name)}\nКарантинда. Текширувдан кейин қарор беринг:")
+    buttons = [[{"text": "✅ Сотувга қайтариш", "callback_data": f"rt:{rc.id}:ok"},
+                {"text": "❌ Шикастланган", "callback_data": f"rt:{rc.id}:no"}]]
+    n = 0
+    for u in s.scalars(select(User).where(User.role.in_([Role.manager.value, Role.owner.value]), User.active.is_(True))):
+        tell(s, u, text, buttons, dedupe_key=f"return:{rc.id}:{u.id}")
+        n += 1
+    return n
+
+
+def ask_fallback(s: Session, order_ref: str, actor: User) -> int:
+    """A dispatch blocked by stale data: managers / the owner may allow a manual release (2 hours, this order only)."""
+    o = s.scalar(select(DispatchOrder).where(DispatchOrder.order_ref == order_ref))
+    if o is None:
+        return 0
+    n = 0
+    for u in s.scalars(select(User).where(User.role.in_([Role.manager.value, Role.owner.value]), User.active.is_(True),
+                                          User.id != actor.id)):
+        tell(s, u, f"🔓 <b>{escape(order_ref)}</b>: {escape(actor.name)} топширмоқчи, лекин SAP / Billz маълумоти "
+                   "эскирган — рақамли чиқариш тўхтатилди. Буюртмани текшириб, қўлда чиқаришга рухсат берасизми "
+                   "(2 соат, фақат шу буюртма)?",
+             [[{"text": "🔓 Рухсат", "callback_data": f"fb:{o.id}"}]], dedupe_key=f"fallback:{o.id}:{u.id}:{now_utc():%F%H}")
+        n += 1
     return n
 
 

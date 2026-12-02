@@ -37,3 +37,5 @@ services:
         sync: false
       - key: BILLZ_SECRET_TOKEN
         sync: false
+      - key: OPENROUTER_API_KEY         # questions in words (omai/agent.py); empty = keywords only
+        sync: false

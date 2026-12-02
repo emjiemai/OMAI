@@ -23,7 +23,7 @@ def s():
 def seed(s):
     allday = dict(shift_start=time(0, 0), shift_end=time(23, 59), workdays="7")
     s.add_all([
-        User(id="otabek", name="Otabek", role="staff", login="otabek", location_code="WH1", manager_id="mgr", **allday),
+        User(id="otabek", name="Otabek", role="staff", location_code="WH1", manager_id="mgr", **allday),
         User(id="store", name="Store custodian", role="custodian", location_code="ST1", manager_id="mgr", **allday),
         User(id="chk", name="Checker", role="checker", **allday),
         User(id="mgr", name="Manager", role="manager", **allday),

@@ -1,4 +1,6 @@
-"""Company login for the staff workspace: login + PIN → a signed token (12 h). Roles are enforced server-side."""
+"""Sessions for the work pages: after Telegram's signed Mini App data is checked (``omai/webapp.py``), the page gets a
+signed token (12 h) naming the person; every API call carries it and roles are enforced on the server. There are no
+logins or PINs (02.12.2026): people are known by their Telegram account, set up in mgmg-agents' Admin Bot."""
 
 from __future__ import annotations
 
@@ -6,25 +8,11 @@ import base64
 import hashlib
 import hmac
 import json
-import os
 import time
 
 from omai.config import settings
 
 TTL = 12 * 3600
-
-
-def hash_pin(pin: str, salt: bytes | None = None) -> str:
-    salt = salt or os.urandom(16)
-    dk = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, 200_000)
-    return base64.b64encode(salt).decode() + "$" + base64.b64encode(dk).decode()
-
-
-def check_pin(pin: str, stored: str | None) -> bool:
-    if not stored or "$" not in stored:
-        return False
-    salt_b64, _ = stored.split("$", 1)
-    return hmac.compare_digest(hash_pin(pin, base64.b64decode(salt_b64)), stored)
 
 
 def _sign(data: bytes) -> str:
@@ -43,5 +31,8 @@ def verify(token: str) -> str | None:
         return None
     if not hmac.compare_digest(sig, _sign(body.encode())):
         return None
-    data = json.loads(base64.urlsafe_b64decode(body))
-    return data["u"] if data["e"] > time.time() else None
+    try:
+        data = json.loads(base64.urlsafe_b64decode(body))
+    except ValueError:
+        return None
+    return data["u"] if data.get("e", 0) > time.time() else None

@@ -158,12 +158,18 @@ def test_billz_sales_sync(s, monkeypatch):
     assert s.scalar(select(Exception_).where(Exception_.kind == "negative_stock"))   # …is flagged
 
 
-def test_api_login_tasks_and_permissions(tmp_path, monkeypatch):
-    from omai import auth, db
+def test_api_telegram_sign_in_tasks_and_permissions(tmp_path, monkeypatch):
+    """The work pages sign in with Telegram's signed Mini App data (no login, no PIN); roles are enforced server-side."""
+    import json
+    import time
+
+    from omai import db, webapp
     from omai.api import app as appmod
     from omai.models import User
     from sqlalchemy.orm import sessionmaker
 
+    token = "123:test"
+    monkeypatch.setattr(settings, "omai_telegram_bot_token", type(settings.omai_telegram_bot_token)(token))
     eng = db.make_engine(f"sqlite:///{tmp_path}/api.db")
     db.Base.metadata.create_all(eng)
     factory = sessionmaker(bind=eng, expire_on_commit=False)
@@ -172,21 +178,30 @@ def test_api_login_tasks_and_permissions(tmp_path, monkeypatch):
     with factory() as s:
         from tests.conftest import seed
         seed(s)
-        s.get(User, "otabek").pin_hash = auth.hash_pin("1234")
-        s.get(User, "mgr").login, s.get(User, "mgr").pin_hash = "mgr", auth.hash_pin("9999")
+        s.get(User, "otabek").telegram_chat_id, s.get(User, "mgr").telegram_chat_id = "501", "502"
         s.commit()
     c = TestClient(appmod.app)
-    assert c.post("/auth/login", json={"login": "otabek", "pin": "0000"}).status_code == 401
-    tok = c.post("/auth/login", json={"login": "otabek", "pin": "1234"}).json()["token"]
-    h = {"Authorization": f"Bearer {tok}"}
+
+    def init(tg_id, key=token, age=0):
+        return webapp.sign({"auth_date": str(int(time.time()) - age), "user": json.dumps({"id": tg_id})}, key)
+
+    assert c.post("/auth/telegram", json={"init_data": init(501, "999:other")}).status_code == 401   # forged
+    assert c.post("/auth/telegram", json={"init_data": init(501, age=2 * 86400)}).status_code == 401  # too old
+    assert c.post("/auth/telegram", json={"init_data": init(777)}).status_code == 403                # no OMAI role
+    r = c.post("/auth/telegram", json={"init_data": init(501)})
+    assert r.status_code == 200 and r.json()["user"]["role"] == "staff"
+    h = {"Authorization": "Bearer " + r.json()["token"]}
+    assert c.get("/me", headers=h).json()["name"] == "Otabek"
     assert c.get("/me/tasks", headers=h).status_code == 200
     assert c.get("/dashboard", headers=h).status_code == 403            # staff: no owner dashboard
+    assert c.get("/admin/users", headers=h).status_code == 404          # the web admin page is gone (Admin Bot instead)
     r = c.post("/receive", headers=h, json={"receipt_id": "A", "po_ref": "P", "sku": "TANITA1", "location": "WH1",
                                             "good_qty": 3})
     assert r.status_code == 200, r.text
     assert all("value" not in row for row in c.get("/stock", headers=h).json())
-    mh = {"Authorization": "Bearer " + c.post("/auth/login", json={"login": "mgr", "pin": "9999"}).json()["token"]}
-    d = c.get("/dashboard", headers=mh).json()
-    assert "measures" in d and any(t["kind"] == "putaway" for t in d["tasks"])
+    mtok = c.post("/auth/telegram", json={"init_data": init(502)}).json()["token"]
+    d = c.get("/dashboard", headers={"Authorization": "Bearer " + mtok}).json()
+    assert "measures" in d and any(t["kind"] == "putaway" for t in d["tasks"]) and "exceptions_total" in d
     assert c.get("/health").json()["ok"]
-    assert c.get("/reports/stock.xlsx", headers=mh).status_code == 200
+    assert c.get(f"/reports/stock.xlsx?t={mtok}").status_code == 200   # Telegram's own download carries the token
+    assert c.get("/reports/stock.xlsx?t=bad").status_code == 401

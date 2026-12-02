@@ -27,8 +27,6 @@ def client(tmp_path, monkeypatch):
     with factory() as s:
         from tests.conftest import seed
         seed(s)
-        for uid in ("otabek", "chk", "own", "mgr"):
-            s.get(User, uid).login, s.get(User, uid).pin_hash = uid, auth.hash_pin("1111")
         record(s, idem_key="opening:WH1:TANITA1", source="sap", kind="opening", strict=False,
                lines=[Line(sku="TANITA1", qty=5, to_loc="WH1", to_bin="G01", to_cond="saleable")])
         c = counting.create(s, location="WH1", counter=s.get(User, "otabek"), checker=s.get(User, "chk"),
@@ -40,8 +38,8 @@ def client(tmp_path, monkeypatch):
     return tc
 
 
-def _h(c, login):
-    return {"Authorization": "Bearer " + c.post("/auth/login", json={"login": login, "pin": "1111"}).json()["token"]}
+def _h(c, uid):
+    return {"Authorization": "Bearer " + auth.issue(uid)}   # the page's session after Telegram sign-in
 
 
 def _task(c, kind):

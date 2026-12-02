@@ -6,9 +6,10 @@
 --     \password omai_reader                -- letters and digits only, so it fits in a URL
 -- Safe to run again (it only replaces OMAI's own schema and functions).
 --
--- What omai_reader can do: connect (read-only, 3 connections, 20 s per query) and call the five functions below.
+-- What omai_reader can do: connect (read-only, 3 connections, 20 s per query) and call the six functions below.
 -- Nothing else: no table, no view, no write. The functions return item codes, names, warehouse codes and quantities
--- only — never prices, values, suppliers, customers or comments (IT sees no company figures).
+-- only — never prices, values, suppliers, customers or comments (IT sees no company figures). people(): who
+-- may use OMAI — Telegram id, name, role, status, ака/опа, work days and the OMAI role the admin set on /xodimlar.
 --
 -- Functions, not views, on purpose: a SQL function with a quoted body is not a dependency of mgmg's tables, so this
 -- never blocks a change in mgmg's database/schema.sql. If mgmg renames a column, only OMAI's sync fails (and says so).
@@ -83,13 +84,29 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
     FROM v_sap_gateway_latest s WHERE s.tool = 'so_open_lines'
 $$;
 
+-- Who is who (02.12.2026): the people registered in OPS Manager Bot (approved in Admin Bot) and the OMAI role the
+-- admin set on their /xodimlar card (mgmg-agents org_bot/omai_access.py; NULL = by their role, 'none' = no OMAI).
+-- Telegram id, name, role, status, ака/опа, work days (seven 1/0, Monday first) — no phone, no data access.
+CREATE OR REPLACE FUNCTION omai_feed.people()
+RETURNS TABLE (telegram_user_id bigint, name text, role text, status text, address text, omai_role text,
+               omai_location text, work_days text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+    SELECT e.telegram_user_id::bigint, coalesce(nullif(btrim(e.full_name), ''), e.display_name), e.role::text,
+           e.status::text, e.address_form::text, e.omai_role::text, e.omai_location::text,
+           CASE WHEN length(e.work_days) = 7 THEN e.work_days
+                ELSE '11111' || CASE WHEN e.works_saturday THEN '1' ELSE '0' END
+                             || CASE WHEN e.works_sunday THEN '1' ELSE '0' END END
+    FROM employees e WHERE e.telegram_user_id IS NOT NULL
+$$;
+
 REVOKE ALL ON FUNCTION omai_feed.sap_pushed(), omai_feed.sap_stock(), omai_feed.sap_items(),
-                       omai_feed.sap_moves(date), omai_feed.sap_orders() FROM PUBLIC;
+                       omai_feed.sap_moves(date), omai_feed.sap_orders(), omai_feed.people() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION omai_feed.sap_pushed(), omai_feed.sap_stock(), omai_feed.sap_items(),
-                          omai_feed.sap_moves(date), omai_feed.sap_orders() TO omai_reader;
+                          omai_feed.sap_moves(date), omai_feed.sap_orders(), omai_feed.people() TO omai_reader;
 
 -- Check (counts only):
 SELECT (SELECT count(*) FROM omai_feed.sap_stock()) AS stock_rows,
        (SELECT count(*) FROM omai_feed.sap_items()) AS items,
        (SELECT count(*) FROM omai_feed.sap_moves(current_date - 45)) AS move_lines,
-       (SELECT count(*) FROM omai_feed.sap_orders()) AS open_order_lines;
+       (SELECT count(*) FROM omai_feed.sap_orders()) AS open_order_lines,
+       (SELECT count(*) FROM omai_feed.people()) AS people;

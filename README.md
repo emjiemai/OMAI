@@ -3,36 +3,81 @@
 OMAI coordinates EMJIEM warehouse and store stock (Garmin, Tanita, Primus equipment, parts, detergents, display
 units, LONDRY supplies): it tracks every movement, compares SAP Business One, 1C and Billz with physical evidence,
 schedules counts, assigns work and follows exceptions to closure. Built to the *OMAI Virtual Warehouse Manager — IT
-team task and build specification*, in the same style as `emjiemai/mgmg-agents`.
+team task and build specification*, in the same style as `emjiemai/mgmg-agents` (the company's system) and
+`emjiemai/AIPRO`: **its own Telegram bot, its own service and database, people and roles from mgmg-agents.**
 
 **OMAI plans and checks; people do the physical work.** Otabek and site staff receive, scan, move, inspect and
 count. OMAI reports what is *verified*, what is *pending* and what is *unknown* (stale sources are shown as such).
 It never writes off stock, approves credit, disposes of goods, disciplines staff or makes purchases.
 
-## What runs, and when (Asia/Tashkent)
+## 1. How people use it — the bot @mgmomaibot
+
+There are **no logins, PINs, web admin page or shell steps** (02.12.2026, the owner: «we have admin panel, we are
+gonna use it from there»):
+
+1. **Access is given in the company's Admin Bot.** A person registers in OPS Manager Bot as usual; the admin opens
+   `/xodimlar` → the person → **🏬 OMAI** and picks the role: омборчи / дўкон масъули (with the SAP warehouse),
+   текширувчи, менежер, бухгалтер, раҳбар, IT — or «⛔ OMAI'сиз». By default the Director is «раҳбар», Омбор is
+   «омборчи» at 01, IT is «IT»; nobody else has access until given a role. Approving roles (менежер, бухгалтер,
+   раҳбар) → the Director is told, with ⛔ to take it back. The person is pointed to @mgmomaibot in OPS Manager Bot.
+2. **They open @mgmomaibot and send /start.** OMAI knows them by their Telegram account (it reads mgmg's people every
+   15 minutes and at once for an unknown account) and shows buttons for their role:
+
+| Role | Buttons under the message box |
+| --- | --- |
+| омборчи, дўкон масъули | 📋 Топшириқларим · 🧾 Иш саҳифаси · ❓ Ёрдам |
+| текширувчи | 📋 Топшириқларим · 📦 Санашлар · 🧾 Иш саҳифаси · ❓ Ёрдам |
+| менежер | 📋 · 📦 Санашлар · ✍️ Тасдиқлаш · 🏬 Омборлар · 📊 Ҳолат · 🧾 · 👥 Уланганлар · ❓ |
+| раҳбар | the manager's + 🚚 Чиқариш |
+| бухгалтер | ✍️ Тасдиқлаш · 🚚 Чиқариш · 📊 Ҳолат · 🧾 · ❓ |
+| IT | 📊 Ҳолат · 👥 Уланганлар · ❓ (counts only, no stock figures) |
+
+3. **Everything else in words** (`omai/agent.py`): «010-02810-10 нечта бор?», «Fenix 8 қаерда?», «санаш қандай
+   кетяпти?», «01 да санаш бошла», «тасдиқлаш керак нарсалар». The AI (OpenRouter, providers that don't keep or train
+   on prompts) only picks one of **that person's** actions; the code does every look-up and every number. Without an
+   AI key the same works by keywords.
+4. **Forms open inside Telegram** (Mini App, signed in by the Telegram account — `omai/webapp.py`): the blind count,
+   receiving, shelving, the checker's review, corrections; «📈 Раҳбар саҳифаси» for managers. The bot's menu button
+   «OMAI» opens the work page too. Opened in a plain browser, the page only says to open it from the bot.
+
+### The manager's steps — taps, not commands (`🏬 Омборлар`)
+
+| Step | In the bot |
+| --- | --- |
+| Hand a warehouse to OMAI | 🏬 → ⚪ 01 → «🔄 OMAI'га ўтказиш» → ✅: OMAI's book starts from SAP's stock there; staff scans rule it from then on (refused when SAP is stale) |
+| Start a count | 📦 Санашлар → «➕ Санаш бошлаш» (or «01 да санаш бошла»): warehouse → who counts → who checks (not the counter) → deadline. The first count is the baseline (by item, whole warehouse); later ones the cycle counts due |
+| Shelves | 🏬 → 🟢 01 → «🗄 Жавон қўшиш» → type `G01-G20 FLOOR` |
+| Put the counted stock on shelves | 🏬 → 🟢 01 → «📥 Жойлаштиришни бошлаш» → who (after the count closes) |
+| Decide a correction | ✍️ Тасдиқлаш → ✅ / ❌, then «▶ Бажариш» (not your own request, not a count you took part in) |
+| Release a customer order | 🚚 Чиқариш → ✅ / ❌ (accountant, owner) |
+| Accept finished work | 📋 → «✋ Қабул кутмоқда» → ✅ Қабул / ↩ Қайтариш |
+
+Staff: a task arrives with ▶ Бошлаш · 🆘 Ёрдам керак · ⚠ Муаммо · ✅ Топшириш (a form task opens the page; a check is
+confirmed with one tap). 🆘 / ⚠ ask for one line and pass it to the manager.
+
+## 2. What runs, and when (Asia/Tashkent)
 
 | When | What | Code |
 | --- | --- | --- |
 | every movement | validate the scan; refuse wrong serials, unavailable stock, frozen bins | `omai/warehouse.py`, `omai/ledger.py` |
 | every 5 min | reminders (one before, one after the deadline, inside shifts) and manager escalation; send the outbox | `omai/tasks.py`, `omai/notify.py` |
-| every 15 min | sync Billz / 1C (SAP arrives by the gateway push); system mismatches, old holds, overdue transfers and receipts; recovery task to IT when a critical source is stale | `omai/routine.py`, `omai/connectors/` |
-| 09:00 | opening, access and hazard checks → the location lead confirms or reports | `routine.opening` |
+| every 15 min | people from mgmg; the SAP warehouses exist; SAP (from mgmg's database), Billz, 1C; system mismatches, old holds, overdue transfers and receipts; recovery task to IT when a critical source is stale | `omai/routine.py`, `omai/people.py`, `omai/connectors/` |
+| 09:00 | opening, access and hazard checks → the person responsible for each place (only places that have one) | `routine.opening` |
 | 09:15 | assign receiving, put-away, dispatch and due counts | `routine.assign` |
 | 11:00, 15:00 | progress review to each person | `routine.progress` |
-| 17:30 / 17:50 | reconcile movements; closing check (locks, keys, handovers) and one short digest | `routine.reconcile_day`, `routine.closing` |
+| 17:30 / 17:50 | reconcile movements; closing check and one short digest to managers / the owner | `routine.reconcile_day`, `routine.closing` |
 | Mon 08:30 | ageing facts and risks (slow, dead, excess, expired, damaged) → AIPRO | `insights.send_ageing_to_aipro` |
 
-Each scheduled slot is keyed (`jobs` table): a restart never runs a slot twice; a failed slot is retried.
+Each scheduled slot is keyed (`jobs` table): a restart never runs a slot twice; a failed slot is retried. At start
+the service creates missing tables and columns itself, the SAP warehouses, reads the people, and points the bot here.
 
-## How it fits together
+## 3. How it fits together
 
 ```
- SAP gateway push → POST /sap/data/{kind} ┐                     ┌── Staff workspace (/)  — mobile, scanner-friendly
-                                     │                          │   blind count form, Start / Need help / Problem / Submit
- 1C OData (GET only) ────────────────┼─▶ connectors/ingest ─▶ ledger (movements, Postgres) ─▶ tasks, counts, approvals
- Billz 2.0 (sales, returns, stock) ──┘   (authority + dedupe)   │
- Approver release → POST /orders/{ref}/release ───────────────────┤── Owner dashboard (/owner), Excel reports
- Telegram buttons → POST /telegram/webhook/{secret} ────────────┘── Outbox → Telegram, AIPRO, MIYA
+ Admin Bot /xodimlar ─▶ mgmg-db employees.omai_role ┐
+ SAP gateway PC ─push─▶ mgmg-api ─▶ mgmg-db ─────────┼─read-only (omai_reader, omai_feed.*)─▶ omai-api ─▶ omai-db
+ 1C OData (GET only) · Billz (read) ─────────────────┘                                          │  (ledger, counts,
+ People ◀──▶ @mgmomaibot ◀──webhook──▶ omai-api: bot, Mini App pages, schedule ──────────────────┘   tasks, approvals)
 ```
 
 ### The stock rules (`omai/ledger.py`)
@@ -72,14 +117,15 @@ correction in OMAI (accounting enters the SAP document). When every line is matc
 
 | Role | Can |
 | --- | --- |
-| staff, custodian | scan, receive, move, count; see own tasks and own location's stock (no costs) |
+| staff (омборчи), custodian (дўкон масъули) | scan, receive, move, count; own tasks and own warehouse's stock (no costs) |
 | checker | independent recounts, evaluate counts, record causes, request corrections |
-| manager | approve within `ADJUSTMENT_LIMIT_MANAGER` (constant in `omai/config.py`), accept work, approve returns to sale, manual release fallback |
+| manager | approve within `ADJUSTMENT_LIMIT_MANAGER` (`omai/config.py`), accept work, approve returns to sale, warehouse steps |
 | accountant | approve within `ADJUSTMENT_LIMIT_ACCOUNTANT`; release orders |
 | owner | everything; receives owner-decision exceptions |
-| it | integrations, recovery tasks |
+| it | status, who is connected, recovery tasks — no stock figures |
 
-Nobody approves their own adjustment; costs and values are shown only to manager / accountant / owner.
+Nobody approves their own adjustment; costs and values are shown only to manager / accountant / owner. Roles are set
+in mgmg-agents' Admin Bot only.
 
 ## Connections
 
@@ -89,71 +135,48 @@ Nobody approves their own adjustment; costs and values are shown only to manager
 | SAP (other way, off) | The office SAP gateway's push script (mgmg-agents `scripts/sap-gateway-push/push-ar-aging.ps1`, `$OmaiHost`) sends the rows of `stock_value`, `goods_receipts`, `stock_transfers`, `inventory_moves` to `POST /sap/data/{kind}` (header `X-Omai-Secret: $SAP_PUSH_WEBHOOK_SECRET`) — SAP's HANA column names as they are. A complete `stock_value` push zeroes what SAP no longer lists; cancellation documents undo their original. No serials / batches, deliveries or returns from the gateway yet. OMAI never posts to SAP. | `omai/connectors/sap_b1.py` |
 | 1C | OData, GET only; compared, never booked. This 1C has no trade stock register: stock = `AccountingRegister_Хозрасчетный/Balance` `КоличествоBalance` on accounts 29xx / 10xx / 28xx (`ONEC_STOCK_ACCOUNTS`), item and склад read from the subconto by type. Item → OMAI by `Item.onec_ref`, else 1C «Артикул» = SAP `ItemCode`; склад by `Location.onec_ref`. Chart and catalog kept 30 min. | `omai/connectors/onec.py` |
 | Billz 2.0 | `/v1/auth/login`, `/v1/product-general-table` by position, one day per call (sales, returns → quarantine). Stock: `/v2/products` → `shop_measurement_values` (checked live 23.11.2026: 1451 products, `active_measurement_value` per shop). | `omai/connectors/billz.py` |
-| Release approval | the accountant / owner (CASH's role) approves in OMAI | `POST /orders/{ref}/release` |
+| Release approval | the accountant / owner (CASH's role) approves in the bot («🚚 Чиқариш») | `omai/telegram_bot.py`, `POST /orders/{ref}/release` |
 | AIPRO, MIYA | rows in the shared `outbox` table (channel `aipro` / `miya`) for those agents to read — minimum data | `omai/notify.py` |
-| Telegram | task messages with buttons — **OMAI's own bot** (`OMAI_TELEGRAM_BOT_TOKEN`, on the OMAI service only). The Admin / OPS Manager bots belong to mgmg-api: their tokens are refused. | `omai/notify.py`, `/telegram/webhook/{secret}` |
+| Telegram | **OMAI's own bot @mgmomaibot** (`OMAI_TELEGRAM_BOT_TOKEN`, on the OMAI service only): keyboards, tasks, button flows, the Mini App pages. The Admin / OPS Manager bots belong to mgmg-api: their tokens are refused. | `omai/telegram_bot.py`, `omai/notify.py` |
+| People | mgmg-agents: `omai_feed.people()` — whoever is registered in OPS Manager Bot, with the OMAI role the admin set on Admin Bot /xodimlar | `omai/people.py` |
+| AI (questions in words) | OpenRouter (`OPENROUTER_API_KEY`, `OMAI_AI_MODEL`): picks the action only; no key = keywords | `omai/agent.py` |
 
-## Run it
+## 4. Test it (three Telegram accounts)
+
+1. **Admin Bot** (`/xodimlar`): account A — «раҳбар» (the second Director account already is, by its role); account B —
+   «омборчи», warehouse 01; account C — «текширувчи». Each person gets a note in OPS Manager Bot.
+2. Each account opens **@mgmomaibot** → `/start` → their buttons appear.
+3. A (раҳбар): 🏬 Омборлар → 🟢 01 → «🗄 Жавон қўшиш» → `G01-G05`; then 📦 Санашлар → «➕ Санаш бошлаш» → 01 → B → C →
+   «Эртага 18:00». (01 is already OMAI's since 24.11; another warehouse: «🔄 OMAI'га ўтказиш» first — needs fresh SAP.)
+4. B: the task arrives → ✅ Топшириш → the blind form (codes and names, no quantities) → counts → «Санашни топшириш».
+5. C: gets «санаш топширилди» → 🔎 Кўриб чиқиш: differences → recount task → cause → «Тузатишни сўраш».
+6. A: ✍️ Тасдиқлаш → ✅ → «▶ Бажариш»; C: «Санашни ёпиш».
+7. Questions in words from each account: «010-02810-10 нечта бор?» (B sees only 01), «санаш қандай кетяпти?» (A, C).
+8. A: 📊 Ҳолат, 👥 Уланганлар; 🧾 → «📈 Раҳбар саҳифаси».
+
+Note: SAP data is as fresh as the gateway PC's push (stopped since 27.11.2026 16:44 — the task must be reinstalled
+on the gateway PC); «OMAI'га ўтказиш» is refused while SAP is stale; counting 01 works anyway.
+
+## 5. Settings (omai-api on Render, `render.yaml`)
+
+`DATABASE_URL` (OMAI's own database), `ENVIRONMENT=production`, `TZ`, `DRY_RUN`, `OMAI_TELEGRAM_BOT_TOKEN`,
+`MGMG_SAP_READER_URL` (omai_reader on mgmg-db — SAP data **and people**), `ONEC_ODATA_URL` / `ONEC_LOGIN` /
+`ONEC_PASSWORD`, `BILLZ_SECRET_TOKEN`, `SAP_PUSH_WEBHOOK_SECRET` (the other way, off), `OPENROUTER_API_KEY`
+(questions in words; empty = keywords). Optional: `OMAI_AI_MODEL` (default `google/gemini-3.8-flash`),
+`OMAI_AI_FALLBACK_MODELS`, `OMAI_AI_DAILY_LIMIT` (400). `RENDER_EXTERNAL_URL` is set by Render (the bot's webhook
+and the Mini App address). Read-only look at the Render setup: `python -m scripts.render_check omai` (variable names
+only). The read-only functions on mgmg-db: `scripts/mgmg_reader.sql` (installed; re-run only when it changes).
+
+## 6. Develop
 
 ```bash
 uv venv .venv && uv pip install -r requirements.txt --python .venv/bin/python
-cp .env.example .env
-.venv/bin/python -m scripts.setup mapping.xlsx          # locations, bins, items, users
-.venv/bin/python -m scripts.setup --pin otabek 4821
-.venv/bin/uvicorn omai.api.app:app --reload
 .venv/bin/python -m pytest -q
 ```
 
-Deploy: Render Blueprint (`render.yaml`) — Postgres + one always-on API that runs the schedule, with only the variables OMAI reads set on the service (no `mgmg-shared` group): `ENVIRONMENT`, `TZ`, `DRY_RUN`, `OMAI_TELEGRAM_BOT_TOKEN`, `SAP_PUSH_WEBHOOK_SECRET`, `MGMG_SAP_READER_URL`, `ONEC_ODATA_URL`, `ONEC_LOGIN`, `ONEC_PASSWORD`, `BILLZ_SECRET_TOKEN`; `DATABASE_URL` comes from OMAI's own database. Or
-`docker compose up`.
-
-## Rehearse count day on your computer (real data, test bot)
-
-```bash
-DATABASE_URL=sqlite:///rehearsal.db .venv/bin/python -m scripts.rehearsal
-```
-
-Builds a local `rehearsal.db` from the live systems (read-only): warehouses, items, SAP and 1C stock, the four 1C
-links; three test people `boss` / `ombor` / `tekshir` (one PIN, asked, never shown); 01 switched to OMAI, shelves
-G01–G10 + FLOOR, and the baseline count sent to `ombor`. The local `.env` needs a **test** bot's token, the 1C
-variables and `MGMG_SAP_READER_URL` (omai_reader with mgmg-db's External host). Then run the web app and the bot
-loop with the same `DATABASE_URL=sqlite:///rehearsal.db` in front. Production is not touched. The whole count runs
-from the pages: `ombor` counts, `tekshir` reviews and recounts, `boss` approves and carries out, `tekshir` closes.
-
-## Test it locally (before production)
-
-Nothing here touches production: a local SQLite file, demo data, and a separate **test** Telegram bot.
-
-1. Create a test bot in @BotFather. Put its token in a local `.env` as `OMAI_TELEGRAM_BOT_TOKEN`, and add
-   `ENVIRONMENT=development`. Do **not** use a production bot's token: the polling loop stops if Telegram says the
-   bot already belongs to a server.
-2. Load the demo data. The demo logins and PINs are listed at the top of `scripts/demo.py`.
-
-   ```bash
-   .venv/bin/python -m scripts.demo
-   ```
-3. Start the web app: the staff workspace is http://localhost:8000 and the owner dashboard is
-   http://localhost:8000/owner.
-
-   ```bash
-   .venv/bin/uvicorn omai.api.app:app --port 8000
-   ```
-4. In another terminal, start the Telegram test loop. It handles messages and buttons, sends reminders, and needs
-   no public URL.
-
-   ```bash
-   .venv/bin/python -m omai.telegram_bot
-   ```
-5. In Telegram, open the test bot and send `/login otabek <PIN>`, then `/tasks`. Press Бошлаш, Ёрдам керак or
-   Report problem. Submit sends a link to the workspace, where the blind count form is.
-6. To run the scheduled steps by hand (09:00 opening, 09:15 assign, 17:50 digest):
-
-   ```bash
-   .venv/bin/python -c "from omai.routine import run_now; print(run_now('closing'))"
-   ```
-
-To start again from scratch, delete `omai.db` and repeat step 2. `WORKSPACE_URL` in `omai/config.py` is
-`http://localhost:8000`, so the Submit link opens only on the computer running the app.
+To try the bot on a laptop: a **test** bot from @BotFather in `.env` as `OMAI_TELEGRAM_BOT_TOKEN` (never the
+production bot: the polling loop refuses a bot that has a webhook), `MGMG_SAP_READER_URL` for people, then
+`.venv/bin/python -m omai.telegram_bot`. The Mini App pages need https, so on a laptop forms open as plain links.
 
 ## Acceptance tests (`tests/test_acceptance.py`)
 
@@ -167,62 +190,21 @@ To start again from scratch, delete `omai.db` and repeat step 2. `WORKSPACE_URL`
 8. Outage → stale data, blocked release, recovery task, manual fallback; costs hidden; no self-approval;
    scheduled slots survive restarts.
 
-## People and access (`/admin`)
+## 7. Still to do before go-live
 
-The owner and IT open `<OMAI address>/admin` and sign in with their login and PIN. There they add people (login,
-name, role, warehouse, PIN), change a role or warehouse, reset a PIN, disconnect someone's Telegram, or **block**
-them: a blocked person can use neither the bot nor the pages, and the bot forgets their chat. Only the owner gives
-the roles that approve or see costs (manager, accountant, owner); nobody blocks or demotes themselves; one active
-owner always stays. Every change is in `audit_log` (what changed, never the PIN).
+* 1C: link each location to its 1C склад (four linked on 24.11: 01, 07, 09, 13); finance confirms
+  `ONEC_STOCK_ACCOUNTS` and fixes the «Артикул» of items that don't carry the SAP code.
+* SAP: serials / batches, deliveries and returns need new gateway tools (+ HANA SELECT grants).
+* Pick / pack / dispatch and transfer forms on the work page (the API and rules exist; today they are confirmed in the
+  bot).
+* Camera/sensor counting and ML ranking are not built: rule-based controls first, as the spec says.
 
-## The bot (@mgmomaibot)
+## 8. Change log (newest first)
 
-`/login <login> <PIN>` once; then buttons under the message box: **📋 Топшириқларим** (open tasks with Бошлаш /
-Ёрдам керак / Муаммо / Топшириш) and, for manager / accountant / owner / IT, **📊 Ҳолат** (`/status`): SAP, 1C and
-Billz freshness, open differences per system, other open problems, overdue tasks — counts only. Free text gets a
-short pointer to the buttons (no AI). A Telegram resend of the same update is answered once.
-
-## Start the pilot (01)
-
-On the morning of the first count, in the omai-api Shell:
-
-```bash
-python -m scripts.load_master --pilot 01            # look only
-python -m scripts.load_master --pilot 01 --apply    # OMAI's book starts from SAP's stock at 01; staff scans rule 01
-```
-
-From then on every movement in or out of 01 is scanned in OMAI; the baseline blind count checks the opening book:
-
-```bash
-python -m scripts.count_day count 01 otabek dilshod 2026-11-28T18:00   # counter, checker (not the counter), deadline
-python -m scripts.count_day show 01                                   # where the counts stand (counts only)
-python -m scripts.count_day bins 01 G01-G20 FLOOR                     # shelves, for putting the stock away after
-python -m scripts.count_day shelve 01 otabek 2026-11-29T18:00         # after the count closes: shelving task
-```
-
-Shelving (workspace → the task → Топшириш): scan the item and the shelf, type the quantity put there. Each scan is
-one movement from "no shelf" to the shelf (a resent scan counts once); only codes and names are shown, never a
-quantity, and shelving is refused while a count is open. The task closes itself when nothing is left without a shelf.
-
-The baseline is counted **by item across the whole warehouse** ("бутун омбор"): after the switch nothing is on a shelf
-yet. The form shows each item's code and name, never a quantity.
-
-## Load warehouses and items
-
-In the Render Shell of omai-api (where the 1C / Billz variables are):
-
-```bash
-python -m scripts.load_master                       # look only: counts, 1C склады, Billz shops
-python -m scripts.load_master --apply               # the 18 SAP warehouses + the 1C items with an Артикул
-python -m scripts.load_master --link 01 onec=cce7ceea     # warehouse 01 = this 1C склад
-python -m scripts.load_master --link G.A._01 billz=<shop id>
-```
-
-## Still to do before go-live
-
-* Fill the location & SKU mapping (SAP WhsCode, Billz shop id, 1C Ref_Key) and the ABC groups.
-* SAP: run `scripts/mgmg_reader.sql` on mgmg-db and set `MGMG_SAP_READER_URL`; for serials / batches, deliveries and returns a new gateway tool is needed (+ HANA SELECT grants).
-* 1C: set each location's `onec_ref` (the 1C склад `Ref_Key`); finance confirms `ONEC_STOCK_ACCOUNTS` and fixes the «Артикул» of items that don't carry the SAP code.
-* Confirm the Billz stock endpoint for our plan.
-* Baseline count of the pilot warehouse, then one store transfer route; expand after acceptance.
-* Camera/sensor counting and ML ranking are not built: start with these rule-based controls, as the spec says.
+| Date | What changed |
+| --- | --- |
+| 2026-12-02 | **Like the company's system** (the owner): people and roles from mgmg-agents' Admin Bot (`omai/people.py`, `omai_feed.people()`); no /login, PINs or web admin page (`/admin`, `scripts/setup`, `demo`, `rehearsal` removed); the work pages are Telegram Mini Apps signed in by the Telegram account (`omai/webapp.py`); the manager's steps are bot taps instead of Render Shell scripts (`omai/master.py`: warehouses exist by themselves, switch to OMAI, start a count, shelves, shelving; `load_master` / `count_day` removed); approvals and order releases as bot cards; finished work accepted in the bot; questions in words (`omai/agent.py`, OpenRouter picks the action, code answers; keywords without a key); opening / closing checks only for places with a responsible person (240 unassigned ones cancelled); a person who never opened the bot isn't retried 8 times; new columns added by themselves at start. |
+| 2026-11-30 | Count review on the work page; SAP movements at OMAI-run warehouses → receive tasks; rehearsal (removed 02.12). |
+| 2026-11-27 | SAP open sales orders → dispatch orders «SAP <DocNum>» waiting for release (`omai_feed.sap_orders`). |
+| 2026-11-24 | SAP from mgmg's database (`omai_reader`); 01 switched to OMAI (opening from SAP). |
+| 2026-11-23 | Backend gaps: SAP gateway rows, 1C accounting register, own bot, Uzbek Cyrillic. First version. |

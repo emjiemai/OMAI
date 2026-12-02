@@ -63,9 +63,13 @@ def _aware(d: datetime) -> datetime:
 
 
 def _lead(s: Session, loc: Location) -> User | None:
+    """Who answers for a place: its custodian, else an active staff member / custodian working there."""
     if loc.custodian_id:
-        return s.get(User, loc.custodian_id)
-    return s.scalar(select(User).where(User.location_code == loc.code, User.active.is_(True)))
+        u = s.get(User, loc.custodian_id)
+        if u is not None and u.active:
+            return u
+    return s.scalar(select(User).where(User.location_code == loc.code, User.active.is_(True),
+                                       User.role.in_([Role.staff.value, Role.custodian.value])).order_by(User.name))
 
 
 def _today_at(h: int, m: int) -> datetime:
@@ -80,9 +84,11 @@ def every_5(s: Session) -> dict:
 
 
 def every_15(s: Session) -> dict:
+    from omai import master, people
     from omai.connectors import billz, mgmg_feed, onec
 
-    out: dict = {}
+    out: dict = {"people": people.refresh(s, force=True), "places": master.ensure(s)}
+    out["noise_cleared"] = clear_unassigned_checks(s)
     for name, ok, fn in (("sap", settings.mgmg_feed_configured, mgmg_feed.sync),
                          ("billz", settings.billz_configured, billz.sync),
                          ("1c", settings.onec_configured, onec.sync)):
@@ -111,11 +117,30 @@ def every_15(s: Session) -> dict:
     return out
 
 
-def opening(s: Session) -> dict:
+def clear_unassigned_checks(s: Session) -> int:
+    """Opening / closing checks made for places nobody is responsible for can never be done (240 piled up by 02.12):
+    cancelled. Checks now go only to places with a responsible person (``opening`` / ``closing``)."""
     n = 0
+    for t in s.scalars(select(Task).where(Task.kind.in_(["safety_open", "safety_close"]), Task.assignee_id.is_(None),
+                                          Task.state == "assigned")):
+        t.state, t.updated_at = "cancelled", now_utc()
+        n += 1
+    return n
+
+
+def _responsible_places(s: Session) -> list[tuple[Location, User]]:
+    out = []
     for loc in s.scalars(select(Location).where(Location.active.is_(True), Location.kind.in_(["warehouse", "store",
                                                                                               "showroom"]))):
         lead = _lead(s, loc)
+        if lead is not None and lead.active:
+            out.append((loc, lead))
+    return out
+
+
+def opening(s: Session) -> dict:
+    n = 0
+    for loc, lead in _responsible_places(s):
         tasks.create(s, kind="safety_open", title=f"{loc.name} очилиш текшируви: кириш, йўлаклар, сақлаш, кимёвий моддалар, "
                                                   f"ускуналар", deadline=_today_at(9, 30),
                      assignee_id=lead.id if lead else None, location=loc.code, ref=f"open:{loc.code}:{now_utc():%F}",
@@ -181,9 +206,7 @@ def reconcile_day(s: Session) -> dict:
 
 
 def closing(s: Session) -> dict:
-    for loc in s.scalars(select(Location).where(Location.active.is_(True), Location.kind.in_(["warehouse", "store",
-                                                                                              "showroom"]))):
-        lead = _lead(s, loc)
+    for loc, lead in _responsible_places(s):
         tasks.create(s, kind="safety_close", title=f"{loc.name} ёпилиши: қулфлар, калитлар топширилди, тугалланмаган ишлар "
                                                    f"топширилди", deadline=_today_at(18, 0),
                      assignee_id=lead.id if lead else None, location=loc.code, ref=f"close:{loc.code}:{now_utc():%F}",

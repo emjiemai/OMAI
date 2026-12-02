@@ -1,7 +1,7 @@
 """Settings, read from the environment (or .env). Secrets never live in the repo.
 
-Only variables that already exist in the company's shared environment are read (the same group mgmg-agents
-uses). ``DATABASE_URL`` is set by Render from the attached database. Everything else is a constant below.
+Only what OMAI reads is set on the omai-api service (``render.yaml``; no mgmg-shared group). ``DATABASE_URL`` is set
+by Render from OMAI's own database. Everything else is a constant below.
 """
 
 from __future__ import annotations
@@ -47,6 +47,11 @@ class Settings(BaseSettings):
 
     # OMAI's OWN bot (@BotFather), set on the OMAI service — never one of the company bots (docs/backend.md §6)
     omai_telegram_bot_token: SecretStr = SecretStr("")
+    # Questions in words (omai/agent.py): the AI only picks the action — no key = keywords. Same OpenRouter as mgmg-agents.
+    openrouter_api_key: SecretStr = SecretStr("")
+    omai_ai_model: str = "google/gemini-3.8-flash"
+    omai_ai_fallback_models: str = "google/gemini-3.7-flash"
+    omai_ai_daily_limit: int = 400
     # The company bots' tokens arrive through mgmg-shared; read only to refuse them.
     admin_bot_telegram_bot_token: SecretStr = SecretStr("")
     ops_manager_bot_telegram_bot_token: SecretStr = SecretStr("")

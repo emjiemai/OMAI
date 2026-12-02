@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OMAI — раҳбар саҳифаси</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root { --bg:#f6f7f9; --card:#fff; --ink:#16181d; --muted:#667085; --line:#e4e7ec; --bad:#c4321c; --warn:#b54708; --ok:#127a43; }
   @media (prefers-color-scheme: dark) { :root { --bg:#111317; --card:#1a1d23; --ink:#e8eaee; --muted:#98a2b3; --line:#2a2f38; --bad:#ff7a66; --warn:#fdb022; --ok:#4cc38a; } }
@@ -24,52 +25,60 @@
 const STATE_UZ = {assigned: 'берилган', in_progress: 'бажарилмоқда', blocked: 'тўхтаган', submitted: 'топширилган', accepted: 'қабул қилинган', recount_required: 'қайта санаш керак', cancelled: 'бекор қилинган'};
 
 const app = document.getElementById('app');
-let token = null; try { token = sessionStorage.getItem('omai'); } catch (e) {}
+let token = null;
+const TG = window.Telegram && window.Telegram.WebApp;
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const pct = v => v == null ? '—' : (v * 100).toFixed(1) + '%';
+const msg = t => { app.innerHTML = `<div class="tile">${esc(t)}</div>`; };
+const SRC = { sap: 'SAP', '1c': '1С', billz: 'Billz' };
+const ACT = { adjustment: 'қолдиққа қўшиш', write_off: 'ҳисобдан чиқариш', disposal: 'утилизация' };
+const when = (iso) => new Date(iso).toLocaleString('ru-RU', { day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit' });
 
-function login() {
-  app.innerHTML = `<div class="tile"><b>OMAI</b><input id="l" placeholder="Логин"> <input id="p" type="password" placeholder="PIN"> <button id="go">Кириш</button> <span id="e" class="high"></span></div>`;
-  go.onclick = async () => {
-    const r = await fetch('/auth/login', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ login: l.value, pin: p.value }) });
-    const b = await r.json(); if (!r.ok) { e.textContent = b.detail; return; }
-    token = b.token; try { sessionStorage.setItem('omai', token); } catch (x) {} load();
-  };
+// Sign-in = the Telegram account (02.12.2026): opened from OMAI's bot («📈 Раҳбар саҳифаси»).
+async function signIn() {
+  if (TG) { try { TG.ready(); TG.expand(); } catch (e) {} }
+  if (!TG || !TG.initData) return msg('Бу саҳифа OMAI ботидан очилади: «🧾 Иш саҳифаси» → «📈 Раҳбар саҳифаси».');
+  const r = await fetch('/auth/telegram', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ init_data: TG.initData }) });
+  const b = await r.json().catch(() => ({}));
+  if (!r.ok) return msg(b.detail || 'Кириб бўлмади');
+  token = b.token; load();
 }
 
 async function load() {
   const r = await fetch('/dashboard', { headers: { Authorization: 'Bearer ' + token } });
-  if (r.status === 401) return login();
-  if (!r.ok) { app.textContent = (await r.json()).detail; return; }
+  if (!r.ok) return msg((await r.json().catch(() => ({}))).detail || 'Бу саҳифа раҳбарлар учун');
   const d = await r.json(), m = d.measures;
   const tiles = [
     ['Қолдиқ аниқлиги', pct(m.inventory_accuracy), `${m.count_lines_verified} қатор текширилди`],
-    ['Serial / batch accuracy', pct(m.serial_batch_accuracy), 'reported separately'],
+    ['Серия / партия аниқлиги', pct(m.serial_batch_accuracy), 'алоҳида ҳисобланади'],
     ['Санаш интизоми', pct(m.count_discipline), `${m.counts_due} та санаш муддатида`],
-    ['Tasks overdue', m.tasks_overdue, 'open past deadline'],
-    ['Open exceptions', m.open_exceptions, 'shown until resolved'],
-    ['Transfers overdue', m.transfers_overdue, ''],
-    ['Incomplete receipts', m.incomplete_receipts, ''],
-    ['Safety overdue', m.safety_overdue, ''],
+    ['Муддати ўтган топшириқлар', m.tasks_overdue, 'очиқ, муддат ўтган'],
+    ['Очиқ муаммолар', m.open_exceptions, 'ҳал бўлгунча кўринади'],
+    ['Кечиккан кўчиришлар', m.transfers_overdue, ''],
+    ['Тугалланмаган қабуллар', m.incomplete_receipts, ''],
+    ['Кечиккан хавфсизлик текширувлари', m.safety_overdue, ''],
   ];
-  if (m.aged_value != null) tiles.push(['Эскирган қолдиқ қиймати', Math.round(m.aged_value).toLocaleString(), `ҳаракатсиз ${Math.round(m.dead_value).toLocaleString()}`]);
+  if (m.aged_value != null) tiles.push(['Эскирган қолдиқ қиймати', Math.round(m.aged_value).toLocaleString('ru-RU'), `ҳаракатсиз ${Math.round(m.dead_value).toLocaleString('ru-RU')}`]);
   app.innerHTML = `
     <h2>Кўрсаткичлар (30 кун)</h2><div class="grid">${tiles.map(t => `<div class="tile"><span class="muted">${t[0]}</span><b>${t[1]}</b><span class="muted">${t[2]}</span></div>`).join('')}</div>
     <h2>Манбалар янгилиги</h2><div class="wrap"><table><tr><th>Манба</th><th>Охирги муваффақият</th><th>Ёши</th><th>Ҳолат</th></tr>
-      ${d.sources.map(s => `<tr><td>${s.source}${s.critical ? ' (муҳим)' : ''}</td><td>${s.last_success ? new Date(s.last_success).toLocaleString() : '—'}</td>
-      <td>${s.age_minutes ?? '—'} дақ.</td><td class="${s.stale ? 'stale' : ''}">${s.stale ? 'ЭСКИРГАН / номаълум' : 'янги'} ${esc(s.last_error || '')}</td></tr>`).join('')}</table></div>
-    <h2>Муаммолар</h2><div class="wrap"><table><tr><th>Тури</th><th>Тафсилот</th><th>Қачондан</th></tr>
-      ${d.exceptions.map(e => `<tr><td class="${e.severity}">${esc(e.kind_label || e.kind)}${e.owner_decision ? ' · раҳбар' : ''}</td><td>${esc(e.detail)}</td><td>${new Date(e.created_at).toLocaleString()}</td></tr>`).join('') || '<tr><td colspan=3 class="muted">None open</td></tr>'}</table></div>
+      ${d.sources.map(s => `<tr><td>${SRC[s.source] || esc(s.source)}${s.critical ? ' (муҳим)' : ''}</td><td>${s.last_success ? when(s.last_success) : '—'}</td>
+      <td>${s.age_minutes ?? '—'} дақ.</td><td class="${s.stale ? 'stale' : ''}">${!s.last_success ? 'уланмаган' : s.stale ? 'ЭСКИРГАН' : 'янги'}${s.last_success && s.last_error ? ' — хато бор' : ''}</td></tr>`).join('')}</table></div>
+    <h2>Муаммолар${d.exceptions_total > d.exceptions.length ? ` (охирги ${d.exceptions.length} та, жами ${d.exceptions_total})` : ''}</h2><div class="wrap"><table><tr><th>Тури</th><th>Тафсилот</th><th>Қачондан</th></tr>
+      ${d.exceptions.map(e => `<tr><td class="${e.severity}">${esc(e.kind_label || e.kind)}${e.owner_decision ? ' · раҳбар' : ''}</td><td>${esc(e.detail)}</td><td>${when(e.created_at)}</td></tr>`).join('') || '<tr><td colspan=3 class="muted">Очиқ муаммо йўқ</td></tr>'}</table></div>
     <h2>Тасдиқ кутаётганлар</h2><div class="wrap"><table><tr><th>Амал</th><th>Сабаб</th><th>Қиймат</th></tr>
-      ${d.approvals.map(a => `<tr><td>${a.action}</td><td>${esc(a.reason)}</td><td>${a.value ?? '—'}</td></tr>`).join('') || '<tr><td colspan=3 class="muted">Йўқ</td></tr>'}</table></div>
+      ${d.approvals.map(a => `<tr><td>${ACT[a.action] || esc(a.action)}</td><td>${esc(a.reason)}</td><td>${a.value != null ? Number(a.value).toLocaleString('ru-RU') : '—'}</td></tr>`).join('') || '<tr><td colspan=3 class="muted">Йўқ</td></tr>'}</table></div>
     <h2>Муддатли топшириқлар</h2><div class="wrap"><table><tr><th>Топшириқ</th><th>Ҳолат</th><th>Муддат</th></tr>
-      ${d.tasks.map(t => `<tr><td>${esc(t.title)}</td><td>${STATE_UZ[t.state] || t.state}${t.overdue ? ' <span class="high">муддати ўтган</span>' : ''}</td><td>${new Date(t.deadline).toLocaleString()}</td></tr>`).join('')}</table></div>
+      ${d.tasks.map(t => `<tr><td>${esc(t.title)}</td><td>${STATE_UZ[t.state] || t.state}${t.overdue ? ' <span class="high">муддати ўтган</span>' : ''}</td><td>${when(t.deadline)}</td></tr>`).join('')}</table></div>
     <h2>Эскириш ва ҳолат</h2><div class="wrap"><table><tr><th>Артикул</th><th>Қаерда</th><th>Миқдор</th><th>Ҳаракатсиз кун</th><th>Белгилар</th></tr>
-      ${d.ageing.map(a => `<tr><td>${esc(a.sku)} ${esc(a.name)}</td><td>${esc(a.loc)}/${esc(a.bin)}</td><td>${a.qty}</td><td>${a.idle_days}</td><td>${a.flags.join(', ')}${a.critical_spare ? ' · keep' : ''}</td></tr>`).join('')}</table></div>
+      ${d.ageing.map(a => `<tr><td>${esc(a.sku)} ${esc(a.name)}</td><td>${esc(a.loc)}/${esc(a.bin)}</td><td>${a.qty}</td><td>${a.idle_days}</td><td>${a.flags.join(', ')}${a.critical_spare ? ' · сақланади' : ''}</td></tr>`).join('')}</table></div>
     <p class="muted"><a href="#" id="xl">Қолдиқни юклаб олиш (Excel)</a></p>`;
-  xl.onclick = async (ev) => { ev.preventDefault(); const b = await (await fetch('/reports/stock.xlsx', { headers: { Authorization: 'Bearer ' + token } })).blob(); const u = URL.createObjectURL(b); const a = document.createElement('a'); a.href = u; a.download = 'omai-stock.xlsx'; a.click(); };
+  // Inside Telegram a file is saved with Telegram's own download (the page can't save a blob there).
+  xl.onclick = (ev) => { ev.preventDefault(); const url = location.origin + '/reports/stock.xlsx?t=' + encodeURIComponent(token);
+    if (TG && TG.downloadFile) { try { TG.downloadFile({ url, file_name: 'omai-stock.xlsx' }); return; } catch (e) {} }
+    window.open(url, '_blank'); };
 }
-token ? load() : login();
+signIn();
 </script>
 </body>
 </html>

@@ -58,7 +58,7 @@ def create(s: Session, *, kind: str, title: str, deadline: datetime, assignee_id
     if notify:
         user = s.get(User, assignee_id) if assignee_id else None
         local = deadline.astimezone(settings.tz).strftime("%H:%M %d.%m")
-        tell(s, user, f"<b>{title}</b>\nМуддат: {local}. {result_required}".strip(), task_buttons(t.id),
+        tell(s, user, f"<b>{title}</b>\nМуддат: {local}. {result_required}".strip(), task_buttons(t.id, t.kind),
              dedupe_key=f"task:{t.id}:new")
         if urgent:
             escalate_now(s, t, "шошилинч деб берилган")
@@ -124,8 +124,10 @@ def _count_submitted(s: Session, count_id: str) -> None:
         return
     parts = [f"мос {r['matched']}"] + [f"{label} {r[k]}" for k, label in (("recount", "қайта санаш"),
              ("investigate", "фарқ тасдиқланди"), ("blank", "саналмаган")) if r[k]]
-    tell(s, s.get(User, c.checker_id), f"🔎 {c.location_code} санаши топширилди ({c.id[:8]}): {', '.join(parts)}.\n"
-         f"Кўриб чиқинг: {settings.public_url}/", dedupe_key=None)
+    from omai.notify import webapp_button
+
+    tell(s, s.get(User, c.checker_id), f"🔎 {c.location_code} санаши топширилди ({c.id[:8]}): {', '.join(parts)}.",
+         [[webapp_button("🔎 Кўриб чиқиш", f"/?count={c.id}")]], dedupe_key=None)
 
 
 def _start_count(s: Session, count_id: str) -> None:
@@ -168,10 +170,18 @@ def _aware(d: datetime) -> datetime:
 
 
 def _manager_of(s: Session, task: Task) -> User | None:
+    """Who unresolved work escalates to: the assignee's manager, else a manager, else the owner."""
     assignee = s.get(User, task.assignee_id) if task.assignee_id else None
     if assignee and assignee.manager_id:
-        return s.get(User, assignee.manager_id)
-    return s.scalar(select(User).where(User.role == Role.manager.value, User.active.is_(True)))
+        mgr = s.get(User, assignee.manager_id)
+        if mgr is not None and mgr.active:
+            return mgr
+    for role in (Role.manager, Role.owner):
+        mgr = s.scalar(select(User).where(User.role == role.value, User.active.is_(True),
+                                          User.id != (task.assignee_id or "")))
+        if mgr is not None:
+            return mgr
+    return None
 
 
 def _on_call(s: Session) -> User | None:
@@ -180,7 +190,7 @@ def _on_call(s: Session) -> User | None:
 
 def escalate_now(s: Session, task: Task, why: str) -> None:
     for person in {p.id: p for p in (_on_call(s), _manager_of(s, task)) if p}.values():
-        tell(s, person, f"🚨 <b>Шошилинч</b> ({why}): {task.title}", task_buttons(task.id),
+        tell(s, person, f"🚨 <b>Шошилинч</b> ({why}): {task.title}", task_buttons(task.id, task.kind),
              dedupe_key=f"task:{task.id}:urgent:{person.id}")
     task.escalated_at = now_utc()
 
@@ -195,7 +205,7 @@ def reminder_tick(s: Session, now: datetime | None = None) -> dict:
         user = s.get(User, t.assignee_id) if t.assignee_id else None
         if not t.reminded_before and deadline - REMIND_BEFORE <= now < deadline:
             if in_shift(user, now):
-                tell(s, user, f"⏰ Муддат {deadline.astimezone(settings.tz):%H:%M} да: {t.title}", task_buttons(t.id),
+                tell(s, user, f"⏰ Муддат {deadline.astimezone(settings.tz):%H:%M} да: {t.title}", task_buttons(t.id, t.kind),
                      dedupe_key=f"task:{t.id}:before")
                 t.reminded_before = True
                 stats["before"] += 1
@@ -203,7 +213,7 @@ def reminder_tick(s: Session, now: datetime | None = None) -> dict:
                 stats["deferred"] += 1
         if now >= deadline and not t.reminded_after:
             if in_shift(user, now) or t.urgent:
-                tell(s, user, f"❗ Муддати ўтди: {t.title}. Илтимос, топширинг ёки нима халақит бераётганини ёзинг.", task_buttons(t.id),
+                tell(s, user, f"❗ Муддати ўтди: {t.title}. Илтимос, топширинг ёки нима халақит бераётганини ёзинг.", task_buttons(t.id, t.kind),
                      dedupe_key=f"task:{t.id}:after")
                 t.reminded_after = True
                 stats["after"] += 1
@@ -215,7 +225,7 @@ def reminder_tick(s: Session, now: datetime | None = None) -> dict:
                 name = user.name if user else "unassigned"
                 tell(s, mgr, f"⬆ Эскалация: «{t.title}» ({name}) муддати "
                              f"{deadline.astimezone(settings.tz):%H:%M %d.%m} да ўтган, ҳолати: {STATE_UZ.get(t.state, t.state)}.",
-                     task_buttons(t.id), dedupe_key=f"task:{t.id}:escalate")
+                     task_buttons(t.id, t.kind), dedupe_key=f"task:{t.id}:escalate")
                 t.escalated_at = now
                 stats["escalated"] += 1
                 audit(s, None, "task.escalate", t.id, to=mgr.id if mgr else None)

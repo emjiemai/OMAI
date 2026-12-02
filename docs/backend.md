@@ -179,13 +179,18 @@ guessing. Its `CLAUDE.md` and `docs/agent-specs/*.md` are the reference.
   - `sendMessage` from OMAI would mix into their chats.
 - **OMAI needs its own bot** (@BotFather) and its own variable, set on the OMAI service, not in `mgmg-shared`.
   OMAI refuses an Admin / OPS Manager token (`settings.telegram_token_is_company_bot`).
-- People's Telegram ids are in mgmg's `employees` table (with role, department, and ака/опа for the polite address).
-  Reuse it only with the owner's decision.
+- **OMAI's bot is @mgmomaibot** (webhook on omai-api, set at every start with its commands and the «OMAI» menu button
+  that opens the work page as a Mini App).
+- **People (decided 02.12.2026, the owner: «we have admin panel, we are gonna use it from there»):** mgmg's
+  `employees` table, read through `omai_feed.people()` — Telegram id, name, role, status, ака/опа, work days and the
+  OMAI role the admin sets on Admin Bot `/xodimlar` → 🏬 OMAI (`employees.omai_role` / `omai_location`; mgmg-agents
+  `org_bot/omai_access.py`). NULL = by role (the Director → owner, Омбор → staff at 01, IT → it), `'none'` = no OMAI.
+  Approving roles → the Director is told in OPS Manager Bot with ⛔. OMAI keeps `users.id = telegram id`.
 
 ## 7. Other systems (not wired into OMAI)
 
 - **Verifix** attendance: licence expired 07.11, the API answers 401 «Нет лицензии».
-- **AI**: OpenRouter only (`OPENROUTER_API_KEY`).
+- **AI**: OpenRouter only (`OPENROUTER_API_KEY`) — OMAI uses it to route questions in words (`omai/agent.py`).
 - **AmoCRM, Didox**: later.
 - **AIPRO** (purchasing), **CASH** (release), **MIYA**: owner-spec agents. AIPRO / OMAI / AI phone operator plan:
   mgmg-agents `docs/plans/2026-11-09-new-specs-plan.md`.

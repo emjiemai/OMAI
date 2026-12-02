@@ -109,13 +109,19 @@ OPEN_TASK_STATES = {TaskState.assigned, TaskState.in_progress, TaskState.blocked
 
 # ----------------------------------------------------------------- people & places
 class User(Base):
+    """A person who may use OMAI. Since 02.12.2026 people come from mgmg-agents (``omai_feed.people()``): whoever is
+    registered in OPS Manager Bot and given an OMAI role on the Admin Bot's /xodimlar card (or has one by their role
+    there). ``id`` = their Telegram id; ``telegram_chat_id`` = the same (a private chat's id is the user's id). No
+    logins or PINs: the bot and the Mini App pages know people by their Telegram account (``omai/people.py``)."""
+
     __tablename__ = "users"
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(120))
     role: Mapped[str] = mapped_column(String(20))
-    login: Mapped[str | None] = mapped_column(String(120), unique=True)
-    pin_hash: Mapped[str | None] = mapped_column(String(200))
     telegram_chat_id: Mapped[str | None] = mapped_column(String(40))
+    source: Mapped[str] = mapped_column(String(10), default="local")   # mgmg = from omai_feed.people()
+    mgmg_role: Mapped[str | None] = mapped_column(String(30))         # their role in mgmg-agents (OPS Manager Bot)
+    address: Mapped[str | None] = mapped_column(String(5))           # aka / opa (set by the admin there)
     location_code: Mapped[str | None] = mapped_column(String(40))
     manager_id: Mapped[str | None] = mapped_column(String(32))
     shift_start: Mapped[time] = mapped_column(Time, default=time(9, 0))
@@ -482,6 +488,16 @@ class AuditLog(Base):
     action: Mapped[str] = mapped_column(String(60))
     ref: Mapped[str | None] = mapped_column(String(200))
     detail: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class BotState(Base):
+    """What the bot is waiting for from one chat (e.g. the shelf names after «Жавонлар»). Expires on its own."""
+
+    __tablename__ = "bot_states"
+    chat_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(30))
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
 
 
 class Skill(Base):

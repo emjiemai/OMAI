@@ -1,4 +1,7 @@
-"""OMAI HTTP API: staff workspace, owner dashboard, webhooks (CASH release, SAP gateway push, Telegram)."""
+"""OMAI HTTP API: the work pages (Telegram Mini Apps), the owner dashboard, the bot's webhook, the SAP push.
+
+Sign-in is by Telegram (``POST /auth/telegram`` with the Mini App's signed data — ``omai/webapp.py``): no logins, PINs or
+web admin page (02.12.2026). People and roles come from mgmg-agents' Admin Bot (``omai/people.py``)."""
 
 from __future__ import annotations
 
@@ -7,19 +10,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from omai.ledger import KIND_UZ
 from omai import approvals, auth, counting, insights, tasks, warehouse
 from omai.config import settings
-from omai.db import SessionLocal, init_db
+from omai.db import SessionLocal, init_db, session_scope
 from omai.ledger import StockError, available, balance
-from omai.models import (APPROVER_ROLES, COST_ROLES, OPEN_TASK_STATES, ROLE_UZ, Approval, Count, Exception_,
-                         Role, Task, User, now_utc)
+from omai.models import (APPROVER_ROLES, COST_ROLES, OPEN_TASK_STATES, Approval, Count, Exception_, Role, Task,
+                         User, now_utc)
 from omai.sources import freshness
 
 STATIC = Path(__file__).parent / "static"
@@ -29,6 +32,11 @@ app = FastAPI(title="OMAI Virtual Warehouse Manager", version="0.1.0")
 @app.on_event("startup")
 def _startup() -> None:
     init_db()
+    from omai import master, people
+
+    with session_scope() as s:
+        master.ensure(s)                     # the SAP warehouses exist (no shell step)
+        print(f"people: {people.refresh(s, force=True)}", flush=True)
     if settings.run_scheduler:
         from omai.routine import start_scheduler
         from omai.telegram_bot import register_webhook
@@ -92,28 +100,37 @@ def owner_page() -> FileResponse:
     return FileResponse(STATIC / "owner.html")
 
 
-@app.get("/admin")
-def admin_page() -> FileResponse:
-    return FileResponse(STATIC / "admin.html")
-
-
 @app.get("/health")
 def health(s: Session = Depends(db)) -> dict:
     return {"ok": True, "sources": freshness(s), "at": now_utc().isoformat()}
 
 
-# ----------------------------------------------------------------- auth
-class LoginIn(BaseModel):
-    login: str
-    pin: str
+# ----------------------------------------------------------------- auth (Telegram Mini App)
+class TelegramIn(BaseModel):
+    init_data: str
 
 
-@app.post("/auth/login")
-def login(body: LoginIn, s: Session = Depends(db)) -> dict:
-    user = s.scalar(select(User).where(User.login == body.login, User.active.is_(True)))
-    if user is None or not auth.check_pin(body.pin, user.pin_hash):
-        raise HTTPException(401, "логин ёки PIN нотўғри")
-    return {"token": auth.issue(user.id), "user": {"id": user.id, "name": user.name, "role": user.role}}
+@app.post("/auth/telegram")
+def auth_telegram(body: TelegramIn, s: Session = Depends(db)) -> dict:
+    """The page opened inside Telegram sends ``Telegram.WebApp.initData``; checked with OMAI's bot token."""
+    from omai import people, webapp
+
+    tg = webapp.verify(body.init_data, settings.omai_telegram_bot_token.get_secret_value())
+    if tg is None:
+        raise HTTPException(401, "OMAI ботидан очинг")
+    user = people.by_telegram(s, tg["id"])
+    if user is None:
+        raise HTTPException(403, "Сиз OMAI'га уланмагансиз: IT Admin Bot'да сизга омбор ролини беради")
+    return {"token": auth.issue(user.id), "user": {"id": user.id, "name": user.name, "role": user.role,
+                                                 "role_label": people.label(user)}}
+
+
+@app.get("/me")
+def me(user: User = Depends(current_user)) -> dict:
+    from omai import people
+
+    return {"id": user.id, "name": user.name, "role": user.role, "role_label": people.label(user),
+            "location": user.location_code}
 
 
 # ----------------------------------------------------------------- tasks
@@ -164,8 +181,19 @@ def stock_one(sku: str, loc: str, user: User = Depends(current_user), s: Session
             "pick_plan": warehouse.pick_plan(s, sku, loc, 10 ** 9)}
 
 
+def user_from_query(t: str = "", authorization: str = Header(default=""), s: Session = Depends(db)) -> User:
+    """A file Telegram downloads itself (``WebApp.downloadFile``) can't carry a header: the session token comes in the
+    address instead (the same 12-hour signed token)."""
+    token = t or authorization.removeprefix("Bearer ").strip()
+    uid = auth.verify(token) if token else None
+    user = s.get(User, uid) if uid else None
+    if user is None or not user.active:
+        raise HTTPException(401, "OMAI ботидан очинг")
+    return user
+
+
 @app.get("/reports/stock.xlsx")
-def stock_xlsx(user: User = Depends(current_user), s: Session = Depends(db)) -> Response:
+def stock_xlsx(user: User = Depends(user_from_query), s: Session = Depends(db)) -> Response:
     return Response(insights.excel(insights.stock_rows(s, user)),
                     media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": "attachment; filename=omai-stock.xlsx"})
@@ -486,12 +514,9 @@ def count_cause(cid: str, lid: int, body: CauseIn, user: User = Depends(need(Rol
 def count_adjust(cid: str, lid: int, user: User = Depends(need(Role.checker, Role.manager)),
                  s: Session = Depends(db)) -> dict:
     a = guard(counting.request_adjustment, s, _count(s, cid), lid, user)
-    from omai.notify import tell
+    from omai.telegram_bot import notify_approvers
 
-    for u in s.scalars(select(User).where(User.role.in_([r.value for r in APPROVER_ROLES]), User.active.is_(True),
-                                          User.id != user.id)):
-        tell(s, u, f"✍️ Тасдиқлаш керак: санашдаги фарқ, {a.payload['sku']} ({a.payload['loc']}). "
-                   f"Иш саҳифасида кўринг: {settings.public_url}/", dedupe_key=f"approval:{a.id}:{u.id}")
+    notify_approvers(s, a, user)   # a card with ✅ / ❌ in Telegram to each approver who may decide it
     return {"approval": a.id, "action": a.action, "value": a.value if Role(user.role) in COST_ROLES else None}
 
 
@@ -555,13 +580,16 @@ def count_close(cid: str, user: User = Depends(need(Role.checker, Role.manager, 
 @app.get("/dashboard")
 def dashboard(user: User = Depends(need(Role.manager, Role.accountant, Role.owner, Role.it)),
               s: Session = Depends(db)) -> dict:
-    ex = s.scalars(select(Exception_).where(Exception_.status == "open").order_by(Exception_.created_at.desc())).all()
+    ex_q = select(Exception_).where(Exception_.status == "open")
+    ex_total = s.scalar(select(func.count()).select_from(ex_q.subquery()))
+    ex = s.scalars(ex_q.order_by(Exception_.created_at.desc()).limit(200)).all()   # the newest 200; the total shown
     states = [st.value for st in OPEN_TASK_STATES] + ["submitted"]
     due = s.scalars(select(Task).where(Task.state.in_(states)).order_by(Task.deadline)).all()
     show_cost = Role(user.role) in COST_ROLES
     return {
         "measures": insights.measures(s, user),
         "sources": freshness(s),
+        "exceptions_total": ex_total,
         "exceptions": [{"id": e.id, "kind": e.kind, "kind_label": KIND_UZ.get(e.kind, e.kind), "severity": e.severity, "detail": e.detail, "ref": e.ref,
                         "owner_decision": e.owner_decision, "created_at": e.created_at.isoformat()} for e in ex],
         "tasks": [task_json(t) for t in due],
@@ -570,137 +598,6 @@ def dashboard(user: User = Depends(need(Role.manager, Role.accountant, Role.owne
                        "value": a.value if show_cost else None, "status": a.status}
                       for a in s.scalars(select(Approval).where(Approval.status == "pending"))],
     }
-
-
-# ----------------------------------------------------------------- admin: people and access
-# The owner and IT manage who may use OMAI (web and Telegram). Only the owner gives or changes the roles that approve
-# or see costs (manager, accountant, owner). Nobody blocks or demotes themselves; one active owner always stays.
-ADMIN_ROLES = (Role.owner, Role.it)
-
-
-def _user_json(u: User) -> dict:
-    return {"id": u.id, "name": u.name, "login": u.login, "role": u.role, "role_label": ROLE_UZ.get(u.role, u.role),
-            "location": u.location_code, "manager_id": u.manager_id, "active": u.active, "on_call": u.on_call,
-            "telegram": bool(u.telegram_chat_id), "has_pin": bool(u.pin_hash),
-            "shift": f"{u.shift_start:%H:%M}–{u.shift_end:%H:%M}", "workdays": u.workdays}
-
-
-def _check_pin(pin: str) -> None:
-    if not (pin.isdigit() and 4 <= len(pin) <= 12):
-        raise HTTPException(400, "PIN 4–12 та рақам бўлсин")
-
-
-def _may_manage(actor: User, role: str) -> None:
-    if Role(actor.role) != Role.owner and Role(role) in APPROVER_ROLES:
-        raise HTTPException(403, "бу лавозимни фақат раҳбар бера олади")
-
-
-def _owners_left(s: Session, without: str) -> int:
-    return len(s.scalars(select(User).where(User.role == Role.owner.value, User.active.is_(True),
-                                            User.id != without)).all())
-
-
-@app.get("/admin/users")
-def admin_users(user: User = Depends(need(*ADMIN_ROLES)), s: Session = Depends(db)) -> dict:
-    from omai.models import Location
-
-    return {"me": user.id, "users": [_user_json(u) for u in s.scalars(select(User).order_by(User.active.desc(), User.name))],
-            "roles": [{"value": r.value, "label": ROLE_UZ[r.value]} for r in Role],
-            "locations": [{"code": loc.code, "name": loc.name} for loc in
-                          s.scalars(select(Location).where(Location.active.is_(True)).order_by(Location.code))]}
-
-
-class NewUserIn(BaseModel):
-    login: str
-    name: str
-    role: str
-    pin: str
-    location: str | None = None
-    manager_id: str | None = None
-
-
-@app.post("/admin/users")
-def admin_add_user(body: NewUserIn, user: User = Depends(need(*ADMIN_ROLES)), s: Session = Depends(db)) -> dict:
-    from omai.ledger import audit
-
-    login_ = body.login.strip().lower()
-    if not login_.replace("_", "").replace(".", "").isalnum() or len(login_) > 32:
-        raise HTTPException(400, "логин: лотин ҳарфлари ва рақамлар, 32 тагача")
-    if body.role not in {r.value for r in Role}:
-        raise HTTPException(400, "лавозим нотўғри")
-    _may_manage(user, body.role)
-    _check_pin(body.pin)
-    if s.get(User, login_) or s.scalar(select(User).where(User.login == login_)):
-        raise HTTPException(409, "бундай логин бор")
-    u = User(id=login_, login=login_, name=body.name.strip()[:120] or login_, role=body.role,
-             pin_hash=auth.hash_pin(body.pin), location_code=body.location or None, manager_id=body.manager_id or None)
-    s.add(u)
-    audit(s, user.id, "user_added", u.id, role=u.role)
-    s.flush()
-    return _user_json(u)
-
-
-class UserChangeIn(BaseModel):
-    name: str | None = None
-    role: str | None = None
-    location: str | None = None
-    manager_id: str | None = None
-    active: bool | None = None
-    on_call: bool | None = None
-    pin: str | None = None
-    telegram_off: bool = False
-
-
-@app.patch("/admin/users/{uid}")
-def admin_change_user(uid: str, body: UserChangeIn, user: User = Depends(need(*ADMIN_ROLES)),
-                      s: Session = Depends(db)) -> dict:
-    from omai.ledger import audit
-
-    u = s.get(User, uid)
-    if u is None:
-        raise HTTPException(404)
-    _may_manage(user, u.role)                       # IT can't touch a manager / accountant / owner
-    changed: list[str] = []
-    if body.role is not None and body.role != u.role:
-        if body.role not in {r.value for r in Role}:
-            raise HTTPException(400, "лавозим нотўғри")
-        if u.id == user.id:
-            raise HTTPException(400, "ўз лавозимингизни ўзгартира олмайсиз")
-        _may_manage(user, body.role)
-        if u.role == Role.owner.value and not _owners_left(s, u.id):
-            raise HTTPException(400, "камида битта раҳбар қолиши керак")
-        u.role = body.role
-        changed.append("role")
-    if body.active is not None and body.active != u.active:
-        if not body.active and u.id == user.id:
-            raise HTTPException(400, "ўзингизни блоклай олмайсиз")
-        if not body.active and u.role == Role.owner.value and not _owners_left(s, u.id):
-            raise HTTPException(400, "камида битта раҳбар қолиши керак")
-        u.active = body.active
-        if not body.active:
-            u.telegram_chat_id = None               # blocked: no more messages, the bot forgets the chat
-        changed.append("active")
-    if body.telegram_off and u.telegram_chat_id:
-        u.telegram_chat_id = None
-        changed.append("telegram")
-    if body.pin is not None:
-        _check_pin(body.pin)
-        u.pin_hash = auth.hash_pin(body.pin)
-        changed.append("pin")
-    for field, attr in (("name", "name"), ("location", "location_code"), ("manager_id", "manager_id"),
-                        ("on_call", "on_call")):
-        value = getattr(body, field)
-        if isinstance(value, str):
-            value = value.strip()[:120] or None
-            if value is None and field == "name":
-                continue                            # a name can't be empty
-        if (value is not None or field in ("location", "manager_id")) and getattr(body, field) is not None \
-                and value != getattr(u, attr):
-            setattr(u, attr, value)
-            changed.append(field)
-    if changed:
-        audit(s, user.id, "user_changed", u.id, fields=changed)   # what changed, never the PIN
-    return _user_json(u)
 
 
 # ----------------------------------------------------------------- integrations
@@ -736,18 +633,22 @@ async def sap_push(request: Request, x_omai_secret: str = Header(default=""), s:
 
 
 @app.post("/telegram/webhook/{secret}")
-async def telegram_webhook(secret: str, request: Request, s: Session = Depends(db)) -> dict[str, Any]:
-    """Task buttons: ``t:<task id>:<start|help|problem|submit>``. Submit from Telegram only opens the workspace
-    link — evidence (scans) is entered there."""
+async def telegram_webhook(secret: str, request: Request, background: BackgroundTasks,
+                           s: Session = Depends(db)) -> dict[str, Any]:
+    """Buttons and messages from OMAI's bot. A question in words is answered right after this reply (in the background),
+    so Telegram never waits on the AI."""
     expected = settings.derived_secret("telegram")
     if not settings.telegram_configured or not expected or not hmac.compare_digest(secret, expected):
         raise HTTPException(403)
     from omai.notify import deliver_outbox
-    from omai.telegram_bot import handle_update
+    from omai.telegram_bot import answer_in_background, handle_update
 
     upd = await request.json()
-    handle_update(s, upd)
+    question = handle_update(s, upd)
+    s.commit()
     deliver_outbox(s)   # reply now, not at the next 5-minute tick
+    if question is not None:
+        background.add_task(answer_in_background, question)
     cq = upd.get("callback_query")
     if cq:   # stop the button's spinner (a method returned in the webhook answer)
         return {"method": "answerCallbackQuery", "callback_query_id": cq["id"]}

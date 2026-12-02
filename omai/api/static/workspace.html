@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OMAI — иш саҳифаси</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root { --bg:#f6f7f9; --card:#fff; --ink:#16181d; --muted:#667085; --line:#e4e7ec; --accent:#1f6feb; --bad:#c4321c; --ok:#127a43; }
   @media (prefers-color-scheme: dark) { :root { --bg:#111317; --card:#1a1d23; --ink:#e8eaee; --muted:#98a2b3; --line:#2a2f38; --accent:#5b9bff; --bad:#ff7a66; --ok:#4cc38a; } }
@@ -28,8 +29,12 @@
 const STATE_UZ = {assigned: 'берилган', in_progress: 'бажарилмоқда', blocked: 'тўхтаган', submitted: 'топширилган', accepted: 'қабул қилинган', recount_required: 'қайта санаш керак', cancelled: 'бекор қилинган'};
 
 const $ = (h) => { const d = document.createElement('div'); d.innerHTML = h; return d; };
-let token = null; try { token = sessionStorage.getItem('omai'); } catch (e) {}
+let token = null, me = null;
 const app = document.getElementById('app');
+const when = (iso) => new Date(iso).toLocaleString('ru-RU', { day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit' });
+const TG = window.Telegram && window.Telegram.WebApp;
+const say = (m) => (TG && TG.showAlert && TG.initData) ? TG.showAlert(String(m)) : alert(m);
+const ask = (m) => new Promise(res => (TG && TG.showConfirm && TG.initData) ? TG.showConfirm(String(m), res) : res(confirm(m)));
 async function api(path, opts = {}) {
   const r = await fetch(path, { ...opts, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token, ...(opts.headers || {}) } });
   const body = await r.json().catch(() => ({}));
@@ -37,32 +42,46 @@ async function api(path, opts = {}) {
   return body;
 }
 function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function message(text) { app.innerHTML = `<div class="card">${esc(text)}</div>`; }
 
-function loginView() {
-  app.innerHTML = `<div class="card"><h3>Кириш</h3>
-    <input id="l" placeholder="Логин" autocomplete="username"><br><br>
-    <input id="p" placeholder="PIN" type="password" inputmode="numeric" autocomplete="current-password"><br>
-    <button class="primary" id="go">Кириш</button> <span id="err" class="over"></span></div>`;
-  document.getElementById('go').onclick = async () => {
-    try {
-      const r = await fetch('/auth/login', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ login: l.value, pin: p.value }) });
-      const b = await r.json(); if (!r.ok) throw new Error(b.detail);
-      token = b.token; try { sessionStorage.setItem('omai', token); } catch (e) {}
-      document.getElementById('who').textContent = b.user.name + ' · ' + b.user.role;
-      tasksView();
-    } catch (e) { err.textContent = e.message; }
-  };
+// Sign-in = the Telegram account (02.12.2026): the page opens from OMAI's bot and Telegram signs who opened it.
+async function signIn() {
+  if (TG) { try { TG.ready(); TG.expand(); } catch (e) {} }
+  if (!TG || !TG.initData) return message('Бу саҳифа OMAI ботидан очилади: ботдаги «OMAI» ёки «🧾 Иш саҳифаси» тугмасини босинг.');
+  try {
+    const r = await fetch('/auth/telegram', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ init_data: TG.initData }) });
+    const b = await r.json().catch(() => ({}));
+    if (!r.ok) return message(b.detail || 'Кириб бўлмади');
+    token = b.token; me = b.user;
+    document.getElementById('who').textContent = b.user.name + ' · ' + b.user.role_label;
+    route();
+  } catch (e) { message('Интернет ёки сервер жавоб бермади. Қайта очинг.'); }
+}
+
+function route() {
+  const q = new URLSearchParams(location.search);
+  if (q.get('count')) return reviewView(q.get('count'));
+  if (q.get('task')) return openTask(q.get('task'));
+  return tasksView();
+}
+
+async function openTask(id) {
+  let list; try { list = await api('/me/tasks'); } catch (e) { return message(e.message); }
+  const t = list.find(x => x.id === id);
+  if (!t) { say('Бу топшириқ ёпилган ёки сизники эмас.'); return tasksView(); }
+  return act(t, 'submit');
 }
 
 async function tasksView() {
   let list;
-  try { list = await api('/me/tasks'); } catch (e) { return loginView(); }
+  try { list = await api('/me/tasks'); } catch (e) { return message(e.message); }
   app.innerHTML = '';
-  await countsSection();
-  await approvalsSection();
+  const r = me ? me.role : null;   // only the lists this role may see (no needless 403s)
+  if (!r || ['checker', 'manager', 'accountant', 'owner'].includes(r)) await countsSection();
+  if (!r || ['manager', 'accountant', 'owner'].includes(r)) await approvalsSection();
   if (!list.length) app.appendChild($('<div class="card muted">Очиқ топшириқ йўқ. Раҳмат.</div>'));
   for (const t of list) {
-    const due = new Date(t.deadline).toLocaleString([], { hour:'2-digit', minute:'2-digit', day:'2-digit', month:'2-digit' });
+    const due = when(t.deadline);
     const c = $(`<div class="card"><b>${esc(t.title)}</b>
       <div class="muted">${esc(t.location || '')} · муддат ${due} ${t.overdue ? '<span class="over">муддати ўтган</span>' : ''} · ${esc(STATE_UZ[t.state] || t.state)}</div>
       <div class="muted">${esc(t.result_required)}</div>
@@ -80,12 +99,28 @@ async function act(t, a) {
     if (a === 'submit' && (t.kind === 'count' || t.kind === 'recount') && t.ref) return countView(t);
     if (a === 'submit' && t.kind === 'shelving' && t.location) return shelvingView(t);
     if (a === 'submit' && t.kind === 'receive' && t.ref) return receiveView(t);
-    let note = '';
-    if (a === 'help' || a === 'problem') { note = prompt('Нима муаммо? Қисқа ёзинг:') || ''; }
-    const evidence = a === 'submit' ? { note: prompt('Нима қилинди? (сканерлар алоҳида сақланади)') || 'бажарилди' } : null;
-    await api(`/tasks/${t.id}/${a}`, { method:'POST', body: JSON.stringify({ note, evidence }) });
+    if (a === 'help' || a === 'problem' || a === 'submit') return noteView(t, a);
+    await api(`/tasks/${t.id}/${a}`, { method:'POST', body: JSON.stringify({ note: '', evidence: null }) });
     tasksView();
-  } catch (e) { alert(e.message); }
+  } catch (e) { say(e.message); }
+}
+
+// A short note instead of the browser's prompt() (which Telegram's in-app browser may not show).
+function noteView(t, a) {
+  const label = { help: 'Нима ёрдам керак?', problem: 'Нима муаммо?', submit: 'Нима қилинди? (қисқа)' }[a];
+  app.innerHTML = `<div class="card"><b>${esc(t.title)}</b><p class="muted">${label}</p>
+    <input id="note" placeholder="Қисқа ёзинг"><br><br>
+    <button class="primary" id="send">Юбориш</button> <button id="back">Орқага</button></div>`;
+  document.getElementById('back').onclick = tasksView;
+  document.getElementById('send').onclick = async () => {
+    const note = document.getElementById('note').value.trim();
+    if (!note && a !== 'submit') return say('Қисқа ёзинг.');
+    try {
+      await api(`/tasks/${t.id}/${a}`, { method:'POST', body: JSON.stringify(
+        a === 'submit' ? { note: '', evidence: { note: note || 'бажарилди' } } : { note, evidence: null }) });
+      tasksView();
+    } catch (e) { say(e.message); }
+  };
 }
 
 // Blind count form: no expected quantity is ever sent to this page.
@@ -113,7 +148,7 @@ async function countView(t) {
       await api(`/counts/${cid}/submit`, { method:'POST', body: JSON.stringify({ entries }) });
       await api(`/tasks/${t.id}/submit`, { method:'POST', body: JSON.stringify({ evidence: { count: cid, lines: entries.length } }) });
       tasksView();
-    } catch (e) { alert(e.message); }
+    } catch (e) { say(e.message); }
   };
 }
 
@@ -121,7 +156,7 @@ async function countView(t) {
 const scanId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2));
 async function shelvingView(t, note) {
   const d = await api(`/shelving/${encodeURIComponent(t.location)}`);
-  if (!d.items.length) { alert('Ҳамма товар жойлашди. Раҳмат!'); return tasksView(); }
+  if (!d.items.length) { say('Ҳамма товар жойлашди. Раҳмат!'); return tasksView(); }
   app.innerHTML = `<div class="card"><b>${esc(t.title)}</b>
     <p class="muted">Товарни ва ячейкани сканерланг, қўйган миқдорингизни ёзинг. Қолди: <b>${d.items.length}</b> та товар.</p>
     <div id="note" class="${note && note.bad ? 'over' : 'muted'}">${esc(note ? note.text : '')}</div>
@@ -149,7 +184,7 @@ async function shelvingView(t, note) {
 async function receiveView(t, note) {
   const poRef = t.ref.slice('receive:'.length);
   const lines = await api('/receiving?po_ref=' + encodeURIComponent(poRef));
-  if (!lines.length) { alert('Бу кирим бўйича қабул қиладиган товар қолмади.'); return tasksView(); }
+  if (!lines.length) { say('Бу кирим бўйича қабул қиладиган товар қолмади.'); return tasksView(); }
   const rid = scanId();
   app.innerHTML = `<div class="card"><b>${esc(t.title)}</b>
     <p class="muted">Келган товарни санаб ёзинг: бутун ва шикастланган алоҳида. Келмаган бўлса бўш қолдиринг.</p>
@@ -196,7 +231,7 @@ async function countsSection() {
 
 // Lines still to be counted show no book quantity and no earlier answers (the recount is blind too).
 async function reviewView(cid, note) {
-  let r; try { r = await api(`/counts/${cid}/review`); } catch (e) { alert(e.message); return tasksView(); }
+  let r; try { r = await api(`/counts/${cid}/review`); } catch (e) { say(e.message); return tasksView(); }
   const open = r.lines.filter(l => !['matched', 'resolved'].includes(l.status));
   const done = r.lines.filter(l => ['matched', 'resolved'].includes(l.status));
   const who = l => l.results.map(x => `${x.round}-санаш: ${esc(x.by)}${x.qty == null ? '' : ' — ' + num(x.qty)}`).join('<br>');
@@ -234,7 +269,7 @@ async function reviewView(cid, note) {
   document.getElementById('eval').onclick = () => go(() => api(`/counts/${cid}/evaluate`, { method:'POST' }), 'Қайта баҳоланди.');
   const cl = document.getElementById('close');
   if (cl) cl.onclick = async () => {
-    try { await api(`/counts/${cid}/close`, { method:'POST' }); alert('Санаш ёпилди. Раҳмат!'); tasksView(); }
+    try { await api(`/counts/${cid}/close`, { method:'POST' }); say('Санаш ёпилди. Раҳмат!'); tasksView(); }
     catch (e) { reviewView(cid, { text: e.message, bad: true }); }
   };
   app.querySelectorAll('[data-save]').forEach(b => b.onclick = () => {
@@ -253,26 +288,24 @@ async function approvalsSection() {
   const c = $(`<div class="card"><b>Тасдиқлаш</b>${list.map(a => `<div style="border-top:1px solid var(--line);margin-top:10px;padding-top:8px">
     <b>${esc(a.action_label)}</b>: ${esc(a.sku)} <span class="muted">${esc(a.name)}</span>
     <div class="muted">${esc(a.loc)}${a.bin ? ' / ' + esc(a.bin) : ''} · ҳисобда ${num(a.book)} → саналди ${num(a.counted)}
-      (фарқ ${a.diff > 0 ? '+' : ''}${num(a.diff)})${a.value != null ? ' · қиймати ' + Number(a.value).toLocaleString() : ''}</div>
+      (фарқ ${a.diff > 0 ? '+' : ''}${num(a.diff)})${a.value != null ? ' · қиймати ' + Number(a.value).toLocaleString('ru-RU') : ''}</div>
     <div class="muted">Сабаб: ${esc(a.reason)} · сўради: ${esc(a.requested_by)} · ${esc(APPROVAL_UZ[a.status] || a.status)}</div>
     ${a.can_decide ? `<button class="primary" data-ok="${a.id}">Тасдиқлаш</button><button data-no="${a.id}">Рад этиш</button>` : ''}
     ${a.status === 'pending' && a.blocked ? `<div class="muted">Сиз тасдиқлай олмайсиз: ${esc(a.blocked)}.</div>` : ''}
     ${a.can_execute ? `<button class="primary" data-ex="${a.id}">Бажариш: қолдиқни тузатиш</button>` : ''}</div>`).join('')}</div>`);
-  const act = async (fn) => { try { await fn(); } catch (e) { alert(e.message); } tasksView(); };
+  const act = async (fn) => { try { await fn(); } catch (e) { say(e.message); } tasksView(); };
   c.querySelectorAll('[data-ok]').forEach(b => b.onclick = () =>
     act(() => api(`/approvals/${b.dataset.ok}/decide`, { method:'POST', body: JSON.stringify({ approve: true }) })));
-  c.querySelectorAll('[data-no]').forEach(b => b.onclick = () => {
-    const note = prompt('Нега рад этяпсиз? Қисқа ёзинг:'); if (note === null) return;
-    act(() => api(`/approvals/${b.dataset.no}/decide`, { method:'POST', body: JSON.stringify({ approve: false, note }) }));
-  });
-  c.querySelectorAll('[data-ex]').forEach(b => b.onclick = () => {
-    if (!confirm('Тасдиқланган тузатиш OMAI қолдиғига киритилади. SAP\'да ҳужжатни бухгалтерия алоҳида киритади. Давом этамизми?')) return;
+  c.querySelectorAll('[data-no]').forEach(b => b.onclick = () =>
+    act(() => api(`/approvals/${b.dataset.no}/decide`, { method:'POST', body: JSON.stringify({ approve: false, note: 'иш саҳифасида рад этилди' }) })));
+  c.querySelectorAll('[data-ex]').forEach(b => b.onclick = async () => {
+    if (!await ask('Тасдиқланган тузатиш OMAI қолдиғига киритилади. SAP\'да ҳужжатни бухгалтерия алоҳида киритади. Давом этамизми?')) return;
     act(() => api(`/approvals/${b.dataset.ex}/execute`, { method:'POST' }));
   });
   app.appendChild(c);
 }
 
-token ? tasksView() : loginView();
+signIn();
 </script>
 </body>
 </html>
